@@ -3,10 +3,11 @@
 declare(strict_types=1);
 
 use Burki24\MosquittoBroker\Broker;
-use Burki24\MosquittoBroker\RaspberryPiBroker;
+use Burki24\MosquittoBroker\LinuxBroker;
 use Burki24\MosquittoBroker\WindowsBroker;
 
 require_once __DIR__ . '/stubs/autoload.php';
+require_once __DIR__ . '/mqtt5.php';
 
 function check(bool $result, string $description): void
 {
@@ -18,6 +19,17 @@ function check(bool $result, string $description): void
 function statusIs(int $instance, int $status): bool
 {
     return IPS_GetInstance($instance)['InstanceStatus'] === $status;
+}
+
+function mqttConnectionTest(int $instance, string $username = '', #[SensitiveParameter] string $password = ''): string
+{
+    ob_start();
+    try {
+        IPS_RequestAction($instance, 'TestConnection', json_encode(['username' => $username, 'password' => $password], JSON_THROW_ON_ERROR));
+        return (string) ob_get_contents();
+    } finally {
+        ob_end_clean();
+    }
 }
 
 function availablePort(): array
@@ -92,19 +104,112 @@ function resetTestDirectory(string $directory): void
 $root = dirname(__DIR__);
 $modulePath = $root . '/MosquittoBroker';
 $module = json_decode(file_get_contents($modulePath . '/module.json'), true, 512, JSON_THROW_ON_ERROR);
+require_once $modulePath . '/BridgeConfiguration.php';
+checkMqtt5Protocol();
+checkBridgeConfiguration();
 $library = json_decode(file_get_contents($root . '/library.json'), true, 512, JSON_THROW_ON_ERROR);
 IPS\Kernel::reset();
 IPS\ModuleLoader::loadSingleModule($modulePath, $library['id']);
 
-class MosquittoBrokerWithTestClock extends MosquittoBroker
+class FailingMaintenanceBroker extends Broker
 {
-    public static function raspberryPiArchitecture(): ?string
+    private bool $running = true;
+
+    public function isRunning(): bool
+    {
+        return $this->running;
+    }
+
+    public function stop(): void
+    {
+        $this->running = false;
+    }
+
+    protected function runtimeFiles(): array
+    {
+        return ['broker.php'];
+    }
+
+    protected function prepareDirectory(): void
+    {
+    }
+
+    protected function extractRuntime(string $work, string $runtime): void
+    {
+        mkdir($runtime);
+        file_put_contents($runtime . '/broker.php', "<?php echo 'mosquitto version " . self::VERSION . "';");
+    }
+
+    protected function brokerCommand(string $runtime): array
+    {
+        return [PHP_BINARY, $runtime . '/broker.php'];
+    }
+
+    protected function passwordCommand(string $runtime): array
+    {
+        return $this->brokerCommand($runtime);
+    }
+
+    protected function passwordPlugin(): string
+    {
+        return 'unused';
+    }
+
+    protected function launch(int $port): void
+    {
+        if ($this->installedVersion() === self::VERSION) {
+            file_put_contents($this->directory . '/mosquitto.db', 'database written by failed candidate');
+            throw new RuntimeException('Simulated startup failure after writing MQTT data.');
+        }
+        check($port === 1883, 'Rollback must restart the original listener.');
+        check(file_get_contents($this->directory . '/mosquitto.db') === 'previous database', 'Rollback must restore the database before restart.');
+        $this->running = true;
+    }
+}
+
+$fixture = sys_get_temp_dir() . '/mosquitto-rollback-' . bin2hex(random_bytes(8));
+mkdir($fixture . '/runtime', 0700, true);
+try {
+    $previousConfig = "listener 1883 127.0.0.1\n";
+    file_put_contents($fixture . '/runtime/broker.php', '<?php /* Previous runtime fixture. */');
+    file_put_contents($fixture . '/runtime/version', '2.1.3');
+    file_put_contents($fixture . '/mosquitto.conf', $previousConfig);
+    file_put_contents($fixture . '/credentials', 'previous credentials');
+    file_put_contents($fixture . '/mosquitto.db', 'previous database');
+    $failingBroker = new FailingMaintenanceBroker($fixture);
+    $failed = false;
+    try {
+        $failingBroker->maintain(true, 1884, false);
+    } catch (RuntimeException $error) {
+        $failed = $error->getMessage() === 'Broker maintenance failed. The previous broker is running again.';
+    }
+    check($failed && $failingBroker->isRunning() && $failingBroker->installedVersion() === '2.1.3', 'A failed update must restore and restart the previous broker.');
+    check($failingBroker->appliedConfiguration() === $previousConfig && file_get_contents($fixture . '/credentials') === 'previous credentials', 'Rollback must preserve the previous configuration and credentials.');
+    check(!file_exists($fixture . '/runtime-maintenance'), 'The rolled back transaction must be finalized.');
+    $journal = $fixture . '/runtime-maintenance';
+    mkdir($journal);
+    rename($fixture . '/runtime', $journal . '/runtime');
+    file_put_contents($journal . '/database', 'previous database');
+    file_put_contents($journal . '/configuration', $previousConfig);
+    file_put_contents($fixture . '/mosquitto.db', 'uncommitted database');
+    $failingBroker->recoverMaintenance();
+    check($failingBroker->installedVersion() === '2.1.3' && file_get_contents($fixture . '/mosquitto.db') === 'previous database', 'An interrupted runtime swap must recover the saved runtime and MQTT database.');
+} finally {
+    resetTestDirectory($fixture);
+}
+
+class MosquittoBrokerWithTestPlatform extends MosquittoBroker
+{
+    public array $formUpdates = [];
+
+    public function linuxTarget(): array
     {
         $machine = strtolower(php_uname('m'));
         if (PHP_OS_FAMILY === 'Linux' && preg_match('/^(aarch64|arm)/', $machine) === 1) {
-            return PHP_INT_SIZE === 8 ? 'arm64' : 'armhf';
+            $platform = in_array('--symbox', $_SERVER['argv'], true) ? 'SymBox' : 'Raspberry Pi';
+            return [$platform, PHP_INT_SIZE === 8 ? 'arm64' : 'armhf'];
         }
-        return null;
+        return ['Stubs', ''];
     }
 
     protected function getTime(): int
@@ -112,28 +217,45 @@ class MosquittoBrokerWithTestClock extends MosquittoBroker
         return time();
     }
 
-    protected function broker(): ?Broker
+    protected function UpdateFormField(string $Field, string $Parameter, mixed $Value): bool
     {
-        $architecture = self::raspberryPiArchitecture();
-        return $architecture === null ? parent::broker() : new RaspberryPiBroker(
-            rtrim(IPS_GetKernelDir(), '/\\') . '/MosquittoBroker/' . $this->InstanceID,
-            $architecture
-        );
+        $this->formUpdates[$Field][$Parameter] = $Value;
+        return parent::UpdateFormField($Field, $Parameter, $Value);
     }
 }
 
 // SymconStubs derives the kernel data path from PHP's process-specific sys_temp_dir.
 $instance = IPS\ObjectManager::registerObject(1);
 $definition = IPS\ModuleLoader::getModule($module['id']);
-$definition['Class'] = MosquittoBrokerWithTestClock::class;
+$definition['Class'] = MosquittoBrokerWithTestPlatform::class;
 IPS\InstanceManager::createInstance($instance, $definition);
 $interface = IPS\InstanceManager::getInstanceInterface($instance);
 check($interface instanceof IPSModuleStrict, 'The broker is not a Strict module.');
+$formFields = static fn (): array => array_column(
+    json_decode($interface->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR)['elements'],
+    null,
+    'name'
+);
+$initialForm = $formFields();
+$historyRows = static fn (): array => array_column(
+    json_decode($interface->GetConfigurationForm(), true, 512, JSON_THROW_ON_ERROR)['actions'],
+    null,
+    'name'
+)['ErrorHistoryPanel']['items'][0]['values'];
+check($historyRows() === [], 'A new instance must have an empty error history.');
+check($initialForm['BrokerOverview']['caption'] === 'Mosquitto is not installed. · Autostart off', 'The initial overview must show the installation and autostart state.');
+check($initialForm['ActiveConnection']['caption'] === 'No active MQTT connection.', 'A fresh instance must show that it has no active connection.');
+check(isset($initialForm['Port'], $initialForm['AllowLan'], $initialForm['CheckPortButton'], $initialForm['InstallAndStartButton']), 'The port settings and their buttons must share one Symcon form scope.');
 check(IPS_GetProperty($instance, 'Port') === 1883, 'The default MQTT port is incorrect.');
 check(!IPS_GetProperty($instance, 'AllowLan') && !IPS_GetProperty($instance, 'AutoStart'), 'LAN access or autostart is enabled by default.');
 
-$architecture = MosquittoBrokerWithTestClock::raspberryPiArchitecture();
-if (!WindowsBroker::isSupported() && $architecture === null) {
+check(!LinuxBroker::isSupported('SymBox', 'armhf'), 'SymOS support must be restricted to arm64.');
+check(!LinuxBroker::isSupported('Ubuntu', 'arm64'), 'An unlisted Linux platform must stay unsupported.');
+[$platform, $architecture] = $interface->linuxTarget();
+if (in_array('--symbox', $_SERVER['argv'], true)) {
+    check($platform === 'SymBox' && $architecture === 'arm64', 'The SymBox integration test requires arm64 Linux.');
+}
+if (!WindowsBroker::isSupported() && $architecture === '') {
     check(statusIs($instance, 201), 'Unsupported platforms must still allow creating and configuring the instance.');
     echo "Symcon module checks passed. Broker integration requires Windows x64 or ARM Linux.\n";
     exit(0);
@@ -141,44 +263,94 @@ if (!WindowsBroker::isSupported() && $architecture === null) {
 
 $runtimeDirectory = rtrim(IPS_GetKernelDir(), '/\\') . '/MosquittoBroker/' . $instance;
 check(!file_exists($runtimeDirectory), 'The test requires a fresh, isolated broker data directory.');
-$broker = $architecture === null ? new WindowsBroker($runtimeDirectory) : new RaspberryPiBroker($runtimeDirectory, $architecture);
+$broker = $architecture === '' ? new WindowsBroker($runtimeDirectory) : new LinuxBroker($runtimeDirectory, $architecture);
 try {
     check(statusIs($instance, 202), 'A new instance must report that Mosquitto is missing.');
-    if ($architecture !== null) {
+    ob_start();
+    IPS_RequestAction($instance, 'Start', 0);
+    IPS_RequestAction($instance, 'Start', 0);
+    ob_end_clean();
+    $history = $historyRows();
+    check(count($history) === 1 && $history[0]['message'] === 'Install Mosquitto before starting the broker.', 'Repeated identical failures must share one entry.');
+    ob_start();
+    for ($attempt = 0; $attempt < 12; $attempt++) {
+        IPS_RequestAction($instance, $attempt % 2 === 0 ? 'Repair' : 'Start', 0);
+    }
+    $secret = bin2hex(random_bytes(12));
+    IPS_RequestAction($instance, 'SaveCredentials', ['username' => 'mqtt-test', 'password' => $secret]);
+    ob_end_clean();
+    $history = $historyRows();
+    check(count($history) === 10 && $history[0]['action'] === 'Save credentials', 'The history must retain the ten latest entries in descending order.');
+    check(!str_contains(json_encode($history), $secret), 'The error history must not contain passwords.');
+    check(json_decode($interface->formUpdates['ErrorHistory']['values'], true) === $history, 'The open and reopened forms must show the same history.');
+    IPS_RequestAction($instance, 'CheckBroker', 0);
+    check($initialForm['InstallAndStartButton']['visible'], 'A new instance must offer the combined install and start action.');
+    if ($architecture !== '') {
         mkdir($runtimeDirectory . '/runtime', 0700, true);
         file_put_contents($runtimeDirectory . '/runtime/version', Broker::VERSION);
-        check(!$broker->isInstalled(), 'A Windows runtime marker satisfied the Raspberry Pi installation check.');
+        check(!$broker->isInstalled(), 'A Windows runtime marker satisfied the Linux installation check.');
     }
-    IPS_RequestAction($instance, 'Install', 0);
-    check(statusIs($instance, 203), 'The install button must queue the installation.');
+    [$occupied, $occupiedPort] = availablePort();
+    $occupiedSettings = ['port' => $occupiedPort, 'allowLan' => false];
+    IPS_RequestAction($instance, 'CheckPort', $occupiedSettings);
+    $portMessage = $interface->formUpdates['PortMessage']['caption'];
+    check(preg_match('/^MQTT port ' . $occupiedPort . ' is unavailable\. Try port (\d+)\.$/', $portMessage, $suggestion) === 1, 'Checking a busy port must return a concrete suggestion.');
+    check($occupiedPort !== (int) $suggestion[1] && IPS_GetProperty($instance, 'Port') === 1883 && statusIs($instance, 202), 'The port check must preserve the saved settings and instance status.');
+    $available = stream_socket_server('tcp://127.0.0.1:' . $suggestion[1]);
+    check(is_resource($available), 'The suggested port could not be bound.');
+    fclose($available);
+
+    IPS_RequestAction($instance, 'InstallAndStart', $occupiedSettings);
+    check(statusIs($instance, 202) && str_contains($interface->formUpdates['OperationMessage']['caption'], 'Save the changed MQTT settings'), 'The combined action must ask the user to save edited settings before starting.');
+    IPS_SetProperty($instance, 'Port', $occupiedPort);
+    IPS_ApplyChanges($instance);
+    ob_start();
+    IPS_RequestAction($instance, 'InstallAndStart', $occupiedSettings);
+    $operation = ob_get_clean();
+    check(statusIs($instance, 206) && str_contains($operation, 'Try port ') && !$broker->isInstalled(), 'A busy port must prevent installation and offer an alternative.');
+    fclose($occupied);
+
+    IPS_SetProperty($instance, 'Port', (int) $suggestion[1]);
+    IPS_ApplyChanges($instance);
+    $settings = ['port' => (int) $suggestion[1], 'allowLan' => false];
+    IPS_RequestAction($instance, 'CheckPort', json_encode($settings, JSON_THROW_ON_ERROR));
+    check($interface->formUpdates['PortMessage']['caption'] === "MQTT port {$settings['port']} is available.", 'The port check rejected the free port.');
+    IPS_RequestAction($instance, 'InstallAndStart', json_encode($settings, JSON_THROW_ON_ERROR));
+    check(statusIs($instance, 203), 'The combined action must queue the installation.');
     IPS_RequestAction($instance, 'RunInstall', 0);
-    check($broker->isInstalled() && statusIs($instance, IS_INACTIVE), 'The official broker package was not installed correctly.');
-    if ($architecture !== null) {
-        check(is_file($runtimeDirectory . '/runtime-' . $architecture . '/usr/sbin/mosquitto'), 'The Raspberry Pi package used the wrong runtime directory.');
-        check(file_get_contents($runtimeDirectory . '/runtime/version') === Broker::VERSION, 'Installing on Raspberry Pi changed the Windows runtime marker.');
+    $port = $settings['port'];
+    check($broker->isInstalled() && statusIs($instance, IS_ACTIVE), 'The installation timer must install and start the broker.');
+    check($interface->formUpdates['ActiveConnection']['caption'] === "Active MQTT connections: 127.0.0.1:$port", 'The open form must display the active listener after installation.');
+    $runningForm = $formFields();
+    $overview = 'Mosquitto version ' . Broker::VERSION;
+    check($runningForm['BrokerOverview']['caption'] === "$overview · Autostart off" && $interface->formUpdates['BrokerOverview']['caption'] === "$overview · Autostart off", 'The open and reopened forms must show the installed version.');
+    check($runningForm['ActiveConnection']['caption'] === "Active MQTT connections: 127.0.0.1:$port" && !$runningForm['InstallAndStartButton']['visible'], 'The reopened form must display the active listener and hide the completed installation action.');
+    IPS_RequestAction($instance, 'CheckPort', $settings);
+    check($interface->formUpdates['PortMessage']['caption'] === "MQTT port $port is in use by this broker.", 'The broker must recognize its own listener when checking a port.');
+    if ($architecture !== '') {
+        check(is_file($runtimeDirectory . '/runtime-' . $architecture . '/usr/sbin/mosquitto'), 'The Linux package used the wrong runtime directory.');
+        check(file_get_contents($runtimeDirectory . '/runtime/version') === Broker::VERSION, 'Installing on Linux changed the Windows runtime marker.');
     }
     IPS_RequestAction($instance, 'Install', 0);
-    check(statusIs($instance, IS_INACTIVE), 'An already installed broker must stay installed.');
+    check(statusIs($instance, IS_ACTIVE), 'An already installed broker must stay active.');
 
     IPS_SetProperty($instance, 'AllowLan', true);
     IPS_ApplyChanges($instance);
     check(statusIs($instance, 204), 'A LAN listener must require saved credentials.');
     IPS_SetProperty($instance, 'AllowLan', false);
-    if ($architecture !== null) {
+    if ($architecture !== '') {
         IPS_SetProperty($instance, 'Port', 188);
         IPS_ApplyChanges($instance);
-        check(statusIs($instance, 204), 'The Raspberry Pi broker must reject reserved ports.');
+        check(statusIs($instance, 204), 'The Linux broker must reject reserved ports.');
     }
-    [$reservation, $port] = availablePort();
-    fclose($reservation);
     IPS_SetProperty($instance, 'Port', $port);
     IPS_ApplyChanges($instance);
     IPS_RequestAction($instance, 'Start', 0);
     check(statusIs($instance, IS_ACTIVE), 'The Start action did not start the broker.');
-    if ($architecture !== null) {
+    if ($architecture !== '') {
         $pid = (int) file_get_contents($runtimeDirectory . '/broker.pid');
         $identity = file_get_contents('/proc/' . $pid . '/status');
-        check(preg_match('/^Uid:\s+\d+\s+([1-9]\d*)/m', $identity) === 1, 'The Raspberry Pi broker retained root privileges.');
+        check(preg_match('/^Uid:\s+\d+\s+([1-9]\d*)/m', $identity) === 1, 'The Linux broker retained root privileges.');
     }
 
     $topic = 'local-test/retained';
@@ -195,22 +367,31 @@ try {
     IPS_SetProperty($instance, 'Port', $occupiedPort);
     IPS_ApplyChanges($instance);
     check(statusIs($instance, 205), 'A saved port change must be indicated while the current broker is running.');
+    check($formFields()['ActiveConnection']['caption'] === "Active MQTT connections: 127.0.0.1:$port", 'The form must keep displaying the running port while a saved change is pending.');
+    check(mqttConnectionTest($instance) === 'MQTT connection successful.' && statusIs($instance, 205), 'The anonymous connection test must use the active port and preserve the pending status.');
     ob_start();
     IPS_RequestAction($instance, 'Start', 0);
     $operation = ob_get_clean();
-    check(statusIs($instance, 206) && $operation !== '', 'A busy port must produce an actionable failure.');
-    fclose($occupied);
+    check(statusIs($instance, 206) && str_contains($operation, 'Try port '), 'A busy port must produce an actionable failure.');
+    check($interface->formUpdates['ActiveConnection']['caption'] === "Active MQTT connections: 127.0.0.1:$port", 'A rejected port change must keep displaying the running listener.');
     fclose(mqttConnect($port, 5));
-    IPS_SetProperty($instance, 'Port', $port);
-    IPS_ApplyChanges($instance);
+    fclose($occupied);
+    IPS_RequestAction($instance, 'Start', 0);
+    $port = $occupiedPort;
+    check(statusIs($instance, IS_ACTIVE) && $interface->formUpdates['ActiveConnection']['caption'] === "Active MQTT connections: 127.0.0.1:$port", 'A successful port change must update the displayed listener.');
+    fclose(mqttConnect($port, 5));
 
-    $password = 'Local-test-' . bin2hex(random_bytes(12));
-    IPS_RequestAction($instance, 'SaveCredentials', ['username' => 'mqtt-test', 'password' => $password]);
+    $password = bin2hex(random_bytes(42));
+    IPS_RequestAction($instance, 'SaveCredentials', json_encode(['username' => 'mqtt-test', 'password' => $password], JSON_THROW_ON_ERROR));
     check($broker->hasCredentials() && statusIs($instance, 205), 'Saved credentials need to mark the running configuration as pending.');
     check(!str_contains(file_get_contents($runtimeDirectory . '/credentials'), $password), 'The password file contains plaintext.');
     check(!str_contains(IPS_GetConfiguration($instance), $password), 'The module properties contain the MQTT password.');
     IPS_RequestAction($instance, 'Start', 0);
     check(statusIs($instance, IS_ACTIVE), 'The broker did not restart with the saved credentials.');
+    $rejected = 'The MQTT port is reachable, but the broker rejected the login.';
+    check(mqttConnectionTest($instance) === $rejected && mqttConnectionTest($instance, 'mqtt-test', 'incorrect-test-password') === $rejected, 'The connection test must report rejected anonymous and incorrect logins.');
+    check(mqttConnectionTest($instance, 'mqtt-test', $password) === 'MQTT connection successful.', 'The connection test must accept valid credentials with a multi-byte MQTT packet length.');
+    check(statusIs($instance, IS_ACTIVE) && $interface->formUpdates['TestPassword']['value'] === '', 'The connection test must clear the password field and preserve the running status.');
     fclose(mqttConnect($port, 5, '', '', false));
     fclose(mqttConnect($port, 5, 'mqtt-test', 'incorrect-test-password', false));
     $publisher = mqttConnect($port, 4, 'mqtt-test', $password);
@@ -222,9 +403,36 @@ try {
     fclose($publisher);
     fclose($subscriber);
 
+    $runtime = $runtimeDirectory . ($architecture === '' ? '/runtime' : '/runtime-' . $architecture);
+    $license = $runtime . ($architecture === '' ? '/epl-v20' : '/usr/share/licenses/mosquitto/epl-v20');
+    $properties = IPS_GetConfiguration($instance);
+    $credentials = file_get_contents($runtimeDirectory . '/credentials');
+    unlink($license);
+    IPS_RequestAction($instance, 'CheckBroker', 0);
+    check(statusIs($instance, 208) && $interface->formUpdates['RepairButton']['enabled'], 'An incomplete installation must offer repair.');
+    IPS_RequestAction($instance, 'Repair', 0);
+    check(statusIs($instance, 207), 'Repair must run in the background.');
+    IPS_RequestAction($instance, 'RunMaintenance', 0);
+    check(is_file($license) && statusIs($instance, IS_ACTIVE), 'Repair must replace the missing files and restart the running broker.');
+    check(!$interface->formUpdates['UpdateButton']['enabled'], 'The current version must not offer an update.');
+
+    // Exercise the version transition with the pinned package in this repeatable integration test.
+    IPS_RequestAction($instance, 'Stop', 0);
+    check(statusIs($instance, IS_INACTIVE), 'The update test must begin with a stopped broker.');
+    file_put_contents($runtime . '/version', '2.1.3');
+    IPS_RequestAction($instance, 'CheckBroker', 0);
+    check($interface->formUpdates['UpdateButton']['enabled'], 'An older managed version must offer an update.');
+    IPS_RequestAction($instance, 'Update', 0);
+    check(statusIs($instance, 207), 'The update must run in the background.');
+    IPS_RequestAction($instance, 'RunMaintenance', 0);
+    check($broker->installedVersion() === Broker::VERSION && statusIs($instance, IS_ACTIVE), 'The update must replace the old runtime and restart the broker.');
+    check(IPS_GetConfiguration($instance) === $properties && file_get_contents($runtimeDirectory . '/credentials') === $credentials, 'Maintenance must preserve the saved settings and credentials.');
+
     IPS_RequestAction($instance, 'Stop', 0);
     check(statusIs($instance, IS_INACTIVE) && !$broker->isRunning(), 'The Stop action did not shut down the broker.');
-    if ($architecture !== null) {
+    check($formFields()['ActiveConnection']['caption'] === 'No active MQTT connection.', 'A stopped instance must no longer display an active connection.');
+    check(mqttConnectionTest($instance, 'mqtt-test', $password) === 'The MQTT port of this broker is unreachable.' && statusIs($instance, IS_INACTIVE), 'The connection test must distinguish a stopped broker from a rejected login.');
+    if ($architecture !== '') {
         file_put_contents($runtimeDirectory . '/broker.pid', (string) getmypid());
         check(!$broker->isRunning(), 'The broker mistook a recycled PID for its running process.');
         IPS_RequestAction($instance, 'Stop', 0);
@@ -232,6 +440,7 @@ try {
     }
     IPS_SetProperty($instance, 'AutoStart', true);
     IPS_ApplyChanges($instance);
+    check($formFields()['BrokerOverview']['caption'] === "$overview · Autostart on" && $interface->formUpdates['BrokerOverview']['caption'] === "$overview · Autostart on", 'Applying the autostart setting must update the overview.');
     $interface->MessageSink(time(), 0, IPS_KERNELSTARTED, []);
     check(statusIs($instance, IS_ACTIVE) && $broker->isRunning(), 'The kernel startup message did not autostart the installed broker.');
     $subscriber = mqttConnect($port, 5, 'mqtt-test', $password);
@@ -239,10 +448,11 @@ try {
     check(readPacket($subscriber)[0] === 0x90, 'The MQTT 5 client could not subscribe after the restart.');
     check(readPacket($subscriber) === [0x31, mqttString($topic) . "\0persisted payload"], 'The retained message did not survive the restart.');
     fclose($subscriber);
+    checkBrokerBridge($definition, $instance, $port, $password);
     $interface->MessageSink(time(), 0, IPS_KERNELSHUTDOWN, []);
     check(!$broker->isRunning(), 'The kernel shutdown message did not stop the broker.');
-    $platform = $architecture === null ? 'Windows x64' : 'Linux ' . $architecture;
-    echo 'Symcon stub lifecycle and Mosquitto ' . Broker::VERSION . " on $platform passed.\n";
+    $target = $architecture === '' ? 'Windows x64' : "$platform ($architecture)";
+    echo 'Symcon stub lifecycle and Mosquitto ' . Broker::VERSION . " for $target passed.\n";
 } finally {
     $broker->stop();
     resetTestDirectory($runtimeDirectory);

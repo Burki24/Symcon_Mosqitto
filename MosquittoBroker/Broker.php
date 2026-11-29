@@ -8,13 +8,20 @@ use FilesystemIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use RuntimeException;
+use Throwable;
+
+require_once __DIR__ . '/BridgeConfiguration.php';
 
 abstract class Broker
 {
     public const VERSION = '2.1.4';
 
-    public function __construct(protected readonly string $directory)
-    {
+    public function __construct(
+        protected readonly string $directory,
+        private readonly string $bridges = '[]',
+        #[\SensitiveParameter]
+        private readonly string $bridgeCredentials = '{}'
+    ) {
     }
 
     abstract public function isRunning(): bool;
@@ -23,17 +30,43 @@ abstract class Broker
 
     public function isInstalled(): bool
     {
+        return $this->installedVersion() !== null;
+    }
+
+    public function installedVersion(): ?string
+    {
         clearstatcache();
         $runtime = $this->directory . '/' . $this->runtimeName();
-        if (@file_get_contents($runtime . '/version') !== self::VERSION) {
-            return false;
+        $version = @file_get_contents($runtime . '/version');
+        if ($version === false || preg_match('/\A\d+\.\d+\.\d+\z/', $version) !== 1) {
+            return null;
+        }
+        // Older managed packages may contain different versioned libraries.
+        if ($version !== self::VERSION) {
+            $command = $this->brokerCommand($runtime);
+            return is_file(end($command)) ? $version : null;
         }
         foreach ($this->runtimeFiles() as $file) {
             if (!is_file($runtime . '/' . $file)) {
-                return false;
+                return null;
             }
         }
-        return true;
+        return $version;
+    }
+
+    public function hasRuntime(): bool
+    {
+        return $this->directoryExists($this->directory . '/' . $this->runtimeName());
+    }
+
+    public function canRepair(?string $installedVersion): bool
+    {
+        return ($installedVersion === null || $installedVersion === self::VERSION) && $this->hasRuntime();
+    }
+
+    public function canUpdate(?string $installedVersion): bool
+    {
+        return $installedVersion !== null && version_compare($installedVersion, self::VERSION, '<');
     }
 
     public function install(): void
@@ -53,35 +86,76 @@ abstract class Broker
         $work = $this->directory . '/install-' . bin2hex(random_bytes(8));
         $this->makeDirectory($work);
         try {
-            $runtime = $work . '/runtime';
-            $this->extractRuntime($work, $runtime);
-            foreach ($this->runtimeFiles() as $file) {
-                if (!is_file($runtime . '/' . $file) || filesize($runtime . '/' . $file) === 0) {
-                    throw new RuntimeException('The downloaded broker package is incomplete.');
-                }
-            }
-            $version = $this->run([...$this->brokerCommand($runtime), '-h'], 10, true);
-            if (!str_contains($version, 'mosquitto version ' . self::VERSION)) {
-                throw new RuntimeException('The extracted broker version is unexpected.');
-            }
-            $this->writeFile($runtime . '/version', self::VERSION);
-            if (!@rename($runtime, $destination)) {
+            if (!@rename($this->stageRuntime($work), $destination)) {
                 throw new RuntimeException('The broker files could not be installed.');
             }
         } finally {
-            $files = new RecursiveIteratorIterator(
-                new RecursiveDirectoryIterator($work, FilesystemIterator::SKIP_DOTS),
-                RecursiveIteratorIterator::CHILD_FIRST
-            );
-            foreach ($files as $file) {
-                if ($file->isDir() && !$file->isLink()) {
-                    @rmdir($file->getPathname());
-                } else {
-                    @unlink($file->getPathname());
-                }
-            }
-            @rmdir($work);
+            $this->removeWorkDirectory($work);
         }
+    }
+
+    public function maintain(bool $update, int $port, bool $allowLan): void
+    {
+        $this->recoverMaintenance();
+        $version = $this->installedVersion();
+        if ($update && !$this->canUpdate($version)) {
+            throw new RuntimeException('No newer broker version is available in this module.');
+        }
+        if (!$this->hasRuntime()) {
+            throw new RuntimeException('Install Mosquitto before running maintenance.');
+        }
+        if (!$update && !$this->canRepair($version)) {
+            throw new RuntimeException('Repair is available for the broker version provided by this module.');
+        }
+
+        $running = $this->isRunning();
+        $trialConfig = $running || $update ? $this->appliedConfiguration() : null;
+        if ($update && !$running && $trialConfig === null) {
+            $trialConfig = $this->configuration($port, $allowLan);
+        }
+        $listener = $this->configurationListener($trialConfig);
+        if (($running || $update) && $listener === null) {
+            throw new RuntimeException('The broker configuration could not be read for maintenance.');
+        }
+        if ($update && !$running) {
+            $this->checkPort($listener['port'], $listener['address'] === '0.0.0.0');
+        }
+
+        $work = $this->directory . '/install-' . bin2hex(random_bytes(8));
+        $this->makeDirectory($work);
+        try {
+            $candidate = $this->stageRuntime($work);
+            $this->replaceRuntime($work, $candidate, $running, $trialConfig, $listener['port'] ?? null);
+        } finally {
+            $this->removeWorkDirectory($work);
+        }
+    }
+
+    public function recoverMaintenance(): void
+    {
+        $journal = $this->maintenanceDirectory();
+        if (!file_exists($journal)) {
+            return;
+        }
+        if (!$this->directoryExists($journal)) {
+            throw new RuntimeException('The broker maintenance could not be finalized.');
+        }
+        $runtime = $this->directory . '/' . $this->runtimeName();
+        $previous = $journal . '/runtime';
+        if (is_dir($previous)) {
+            $this->stop();
+            foreach ($this->maintenanceFiles() as $name => $path) {
+                $this->restoreMaintenanceFile($journal . '/' . $name, $path);
+            }
+            if ((is_dir($runtime) && !@rename($runtime, $journal . '/rejected')) || !@rename($previous, $runtime)) {
+                throw new RuntimeException('The previous broker runtime could not be restored.');
+            }
+        }
+        $retired = $this->directory . '/maintenance-clean-' . bin2hex(random_bytes(8));
+        if (!@rename($journal, $retired)) {
+            throw new RuntimeException('The broker maintenance could not be finalized.');
+        }
+        $this->removeWorkDirectory($retired);
     }
 
     public function hasCredentials(): bool
@@ -134,18 +208,66 @@ abstract class Broker
 
         $address = $allowLan ? '0.0.0.0' : '127.0.0.1';
         $config = "listener $port $address\nprotocol mqtt\npersistence true\nlog_dest none\n" . $this->platformConfiguration();
-        if ($credentials === null) {
-            return $config . "allow_anonymous true\n";
-        }
-        return $config . "allow_anonymous false\n"
+        $config .= $credentials === null ? "allow_anonymous true\n" : "allow_anonymous false\n"
             . 'plugin ' . $this->passwordPlugin() . "\nplugin_opt_password_file credentials\n"
             . "# Credentials SHA-256: $credentials\n";
+        return $config . BridgeConfiguration::render($this->bridges, $this->bridgeCredentials, $port, basename($this->directory));
     }
 
     public function appliedConfiguration(): ?string
     {
         $config = @file_get_contents($this->directory . '/mosquitto.conf');
         return $config === false ? null : $config;
+    }
+
+    public function appliedListener(): ?array
+    {
+        return $this->configurationListener($this->appliedConfiguration());
+    }
+
+    public function checkPort(int $port, bool $allowLan): bool
+    {
+        $this->validatePort($port);
+        if ($port === ($this->appliedListener()['port'] ?? null) && $this->isRunning()) {
+            return true;
+        }
+        $this->requireAvailablePort($port, $allowLan);
+        return false;
+    }
+
+    public function testConnection(string $username, #[\SensitiveParameter] string $password): string
+    {
+        if (strlen($username) > 64 || !mb_check_encoding($username, 'UTF-8') || str_contains($username, "\0")
+            || strlen($password) > 128 || ($username === '' && $password !== '')) {
+            throw new RuntimeException('Enter valid MQTT test credentials or leave both fields empty.');
+        }
+        $listener = $this->appliedListener();
+        if ($listener === null || !$this->isRunning()) {
+            return 'The MQTT port of this broker is unreachable.';
+        }
+        $socket = @stream_socket_client('tcp://127.0.0.1:' . $listener['port'], $code, $error, 1.0);
+        if ($socket === false) {
+            return 'The MQTT port of this broker is unreachable.';
+        }
+        try {
+            stream_set_timeout($socket, 2);
+            $packet = $this->connectionTestPacket($username, $password);
+            $response = @fwrite($socket, $packet) === strlen($packet) ? @stream_get_contents($socket, 4) : false;
+            if ($response === false || strlen($response) !== 4 || !str_starts_with($response, "\x20\x02\x00")) {
+                return 'The port is reachable, but no valid MQTT response was received.';
+            }
+            if ($response[3] === "\x00") {
+                @fwrite($socket, "\xe0\x00");
+                return 'MQTT connection successful.';
+            }
+            return match (ord($response[3])) {
+                4, 5    => 'The MQTT port is reachable, but the broker rejected the login.',
+                1, 2, 3 => 'The MQTT port is reachable, but the broker refused the connection.',
+                default => 'The port is reachable, but no valid MQTT response was received.'
+            };
+        } finally {
+            fclose($socket);
+        }
     }
 
     public function start(int $port, bool $allowLan): void
@@ -159,19 +281,15 @@ abstract class Broker
         if ($running && $config === $previous) {
             return;
         }
-        $previousPort = $this->configurationPort($previous);
+        $previousPort = $this->configurationListener($previous)['port'] ?? null;
         if (!$running || $port !== $previousPort) {
-            $address = $allowLan ? '0.0.0.0' : '127.0.0.1';
-            $probe = @stream_socket_server("tcp://$address:$port");
-            if ($probe === false) {
-                throw new RuntimeException('The configured MQTT port could not be opened. Check whether it is already in use.');
-            }
-            fclose($probe);
+            $this->requireAvailablePort($port, $allowLan);
         }
 
         if ($running) {
             $this->stop();
         }
+        $swapped = false;
         try {
             $this->writeFile($this->directory . '/mosquitto.conf', $config);
             $this->launch($port);
@@ -220,8 +338,28 @@ abstract class Broker
         return '';
     }
 
+    protected function persistenceFile(): string
+    {
+        return $this->directory . '/mosquitto.db';
+    }
+
     protected function protectCredentials(string $path): void
     {
+    }
+
+    protected function firstAvailablePort(string $address, array $ports): ?int
+    {
+        foreach ($ports as $port) {
+            $socket = @stream_socket_server("tcp://$address:$port");
+            if ($socket !== false) {
+                $endpoint = stream_socket_get_name($socket, false);
+                fclose($socket);
+                if ($endpoint !== false) {
+                    return (int) substr(strrchr($endpoint, ':'), 1);
+                }
+            }
+        }
+        return null;
     }
 
     protected function run(
@@ -230,14 +368,15 @@ abstract class Broker
         bool $capture = false,
         #[\SensitiveParameter]
         string $input = '',
-        string $error = 'A broker tool could not be executed.'
+        string $error = 'A broker tool could not be executed.',
+        ?string $workingDirectory = null
     ): string {
         $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
         $process = @proc_open($command, [
             0 => $input === '' ? ['file', $null, 'r'] : ['pipe', 'r'],
             1 => $capture ? ['pipe', 'w'] : ['file', $null, 'w'],
             2 => ['file', $null, 'w']
-        ], $pipes, $this->directory, null, ['bypass_shell' => true, 'create_no_window' => true]);
+        ], $pipes, $workingDirectory ?? $this->directory, null, ['bypass_shell' => true, 'create_no_window' => true]);
         if (!is_resource($process)) {
             throw new RuntimeException($error);
         }
@@ -320,11 +459,24 @@ abstract class Broker
         }
     }
 
+    protected function protectConfiguration(string $path): void
+    {
+        if (PHP_OS_FAMILY !== 'Windows' && (is_link($path) || !@chmod($path, 0600))) {
+            throw new RuntimeException('The broker configuration could not be protected.');
+        }
+    }
+
     private function writeFile(string $path, string $contents): void
     {
         $temporary = $path . '.' . bin2hex(random_bytes(8));
         try {
-            if (@file_put_contents($temporary, $contents) !== strlen($contents) || !@rename($temporary, $path)) {
+            if (@file_put_contents($temporary, $contents) !== strlen($contents)) {
+                throw new RuntimeException('A broker configuration file could not be saved.');
+            }
+            if (basename($path) === 'mosquitto.conf') {
+                $this->protectConfiguration($temporary);
+            }
+            if (!@rename($temporary, $path)) {
                 throw new RuntimeException('A broker configuration file could not be saved.');
             }
         } finally {
@@ -334,15 +486,182 @@ abstract class Broker
         }
     }
 
-    private function configurationPort(?string $configuration): ?int
+    private function stageRuntime(string $work): string
     {
-        return $configuration !== null && preg_match('/^listener (\d+) /m', $configuration, $match) === 1
-            ? (int) $match[1]
-            : null;
+        $runtime = $work . '/runtime';
+        $this->extractRuntime($work, $runtime);
+        foreach ($this->runtimeFiles() as $file) {
+            if (!is_file($runtime . '/' . $file) || filesize($runtime . '/' . $file) === 0) {
+                throw new RuntimeException('The downloaded broker package is incomplete.');
+            }
+        }
+        $version = $this->run([...$this->brokerCommand($runtime), '-h'], 10, true);
+        if (preg_match('/^mosquitto version ' . preg_quote(self::VERSION, '/') . '(?:\s|$)/m', $version) !== 1) {
+            throw new RuntimeException('The extracted broker version is unexpected.');
+        }
+        $this->writeFile($runtime . '/version', self::VERSION);
+        return $runtime;
+    }
+
+    private function replaceRuntime(string $work, string $candidate, bool $running, ?string $config, ?int $port): void
+    {
+        $journal = $this->maintenanceDirectory();
+        $runtime = $this->directory . '/' . $this->runtimeName();
+        if ($running) {
+            $this->stop();
+        }
+        try {
+            $snapshot = $work . '/rollback';
+            $this->makeDirectory($snapshot);
+            foreach ($this->maintenanceFiles() as $name => $path) {
+                if (file_exists($path) || is_link($path)) {
+                    $this->copyMaintenanceFile($path, $snapshot . '/' . $name);
+                } else {
+                    $this->writeFile($snapshot . '/' . $name . '.absent', '');
+                }
+            }
+            // Publish the complete snapshot before moving the old runtime.
+            if (!@rename($snapshot, $journal) || !@rename($runtime, $journal . '/runtime') || !@rename($candidate, $runtime)) {
+                throw new RuntimeException('The broker files could not be replaced.');
+            }
+            $swapped = true;
+            if ($config !== null && $port !== null) {
+                $this->writeFile($this->directory . '/mosquitto.conf', $config);
+                $this->launch($port);
+            }
+            // Moving the journal out of its fixed location commits the replacement.
+            if (!@rename($journal, $work . '/completed')) {
+                throw new RuntimeException('The broker maintenance could not be finalized.');
+            }
+        } catch (Throwable $error) {
+            $restart = $running || ($swapped && $config !== null);
+            try {
+                $this->recoverMaintenance();
+                if ($restart && $port !== null && $config !== null && !$this->isRunning()) {
+                    if ($this->appliedConfiguration() === null) {
+                        $this->writeFile($this->directory . '/mosquitto.conf', $config);
+                    }
+                    $this->launch($port);
+                }
+            } catch (Throwable $recoveryError) {
+                throw new RuntimeException('Broker maintenance failed and the previous broker could not be restored or started.', 0, $recoveryError);
+            }
+            throw new RuntimeException(
+                $restart ? 'Broker maintenance failed. The previous broker is running again.' : 'Broker maintenance failed. The previous installation was restored.',
+                0,
+                $error
+            );
+        }
+    }
+
+    private function maintenanceDirectory(): string
+    {
+        return $this->directory . '/' . $this->runtimeName() . '-maintenance';
+    }
+
+    private function maintenanceFiles(): array
+    {
+        return ['configuration' => $this->directory . '/mosquitto.conf', 'database' => $this->persistenceFile()];
+    }
+
+    private function copyMaintenanceFile(string $source, string $destination): void
+    {
+        $message = 'The broker configuration or MQTT database could not be preserved.';
+        if (is_link($source) || !is_file($source) || !@copy($source, $destination)) {
+            throw new RuntimeException($message);
+        }
+        if (PHP_OS_FAMILY !== 'Windows') {
+            $owner = fileowner($source);
+            $group = filegroup($source);
+            $mode = fileperms($source);
+            if ($owner === false || $group === false || $mode === false
+                || ($owner !== fileowner($destination) && !@chown($destination, $owner))
+                || ($group !== filegroup($destination) && !@chgrp($destination, $group))
+                || !@chmod($destination, $mode & 0777)) {
+                throw new RuntimeException($message);
+            }
+        }
+    }
+
+    private function restoreMaintenanceFile(string $backup, string $destination): void
+    {
+        $message = 'The previous broker configuration or MQTT database could not be restored.';
+        if (!is_file($backup)) {
+            if (!is_file($backup . '.absent') || ((file_exists($destination) || is_link($destination)) && !@unlink($destination))) {
+                throw new RuntimeException($message);
+            }
+            return;
+        }
+        $temporary = $destination . '.' . bin2hex(random_bytes(8));
+        try {
+            $this->copyMaintenanceFile($backup, $temporary);
+            if (!@rename($temporary, $destination)) {
+                throw new RuntimeException($message);
+            }
+        } finally {
+            if (is_file($temporary)) {
+                @unlink($temporary);
+            }
+        }
+    }
+
+    private function removeWorkDirectory(string $directory): void
+    {
+        $files = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($files as $file) {
+            if ($file->isDir() && !$file->isLink()) {
+                @rmdir($file->getPathname());
+            } else {
+                @unlink($file->getPathname());
+            }
+        }
+        @rmdir($directory);
+    }
+
+    private function requireAvailablePort(int $port, bool $allowLan): void
+    {
+        $address = $allowLan ? '0.0.0.0' : '127.0.0.1';
+        $available = $this->firstAvailablePort($address, [...range($port, min($port + 10, 65535)), 0]);
+        if ($available !== $port) {
+            throw new PortUnavailableException($port, $available);
+        }
+    }
+
+    private function configurationListener(?string $configuration): ?array
+    {
+        if ($configuration === null || preg_match('/^listener (\d+) (127\.0\.0\.1|0\.0\.0\.0)\r?$/m', $configuration, $match) !== 1) {
+            return null;
+        }
+        return ['port' => (int) $match[1], 'address' => $match[2]];
+    }
+
+    private function connectionTestPacket(string $username, #[\SensitiveParameter] string $password): string
+    {
+        // MQTT 3.1.1 CONNECT with Clean Session and a dedicated random client ID.
+        $clientId = 'symcontest' . bin2hex(random_bytes(6));
+        $flags = $username === '' ? "\x02" : "\xc2";
+        $body = "\x00\x04MQTT\x04" . $flags . "\x00\x05" . pack('n', strlen($clientId)) . $clientId;
+        if ($username !== '') {
+            $body .= pack('n', strlen($username)) . $username . pack('n', strlen($password)) . $password;
+        }
+        $length = strlen($body);
+        $encodedLength = $length < 128 ? chr($length) : chr(($length & 127) | 128) . chr($length >> 7);
+        return "\x10" . $encodedLength . $body;
     }
 
     private function directoryExists(string $path): bool
     {
         return is_dir($path) && !is_link($path);
+    }
+}
+
+final class PortUnavailableException extends RuntimeException
+{
+    public function __construct(public readonly int $port, public readonly ?int $suggestedPort)
+    {
+        parent::__construct('The configured MQTT port could not be opened. Check whether it is already in use.');
     }
 }

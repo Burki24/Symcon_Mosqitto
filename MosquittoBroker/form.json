@@ -1,6 +1,16 @@
 {
     "elements": [
         {
+            "type": "Label",
+            "name": "BrokerOverview",
+            "caption": ""
+        },
+        {
+            "type": "Label",
+            "name": "ActiveConnection",
+            "caption": "No active MQTT connection."
+        },
+        {
             "type": "NumberSpinner",
             "name": "Port",
             "caption": "MQTT port",
@@ -16,18 +26,203 @@
             "type": "CheckBox",
             "name": "AutoStart",
             "caption": "Start Mosquitto when Symcon starts"
-        }
-    ],
-    "actions": [
+        },
+        {
+            "type": "ExpansionPanel",
+            "caption": "MQTT 5 bridges",
+            "items": [
+                {
+                    "type": "Label",
+                    "caption": "For two brokers on this host, use 127.0.0.1 and the port of the other broker. Configure a bidirectional route on one broker only."
+                },
+                {
+                    "type": "List",
+                    "name": "Bridges",
+                    "caption": "Bridge rules",
+                    "rowCount": 5,
+                    "add": true,
+                    "delete": true,
+                    "columns": [
+                        {
+                            "caption": "Bridge name",
+                            "name": "Name",
+                            "width": "110px",
+                            "add": "",
+                            "edit": {
+                                "type": "ValidationTextBox"
+                            }
+                        },
+                        {
+                            "caption": "Target host",
+                            "name": "Host",
+                            "width": "150px",
+                            "add": "127.0.0.1",
+                            "edit": {
+                                "type": "ValidationTextBox"
+                            }
+                        },
+                        {
+                            "caption": "Target port",
+                            "name": "Port",
+                            "width": "90px",
+                            "add": 1884,
+                            "edit": {
+                                "type": "NumberSpinner",
+                                "minimum": 1,
+                                "maximum": 65535
+                            }
+                        },
+                        {
+                            "caption": "Topic filter",
+                            "name": "Topic",
+                            "width": "auto",
+                            "add": "",
+                            "edit": {
+                                "type": "ValidationTextBox"
+                            }
+                        },
+                        {
+                            "caption": "Direction",
+                            "name": "Direction",
+                            "width": "120px",
+                            "add": "out",
+                            "edit": {
+                                "type": "Select",
+                                "options": [
+                                    {
+                                        "caption": "Outgoing",
+                                        "value": "out"
+                                    },
+                                    {
+                                        "caption": "Incoming",
+                                        "value": "in"
+                                    },
+                                    {
+                                        "caption": "Both directions",
+                                        "value": "both"
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "caption": "QoS",
+                            "name": "QoS",
+                            "width": "65px",
+                            "add": 1,
+                            "edit": {
+                                "type": "NumberSpinner",
+                                "minimum": 0,
+                                "maximum": 2
+                            }
+                        },
+                        {
+                            "caption": "Local prefix",
+                            "name": "LocalPrefix",
+                            "width": "125px",
+                            "add": "",
+                            "edit": {
+                                "type": "ValidationTextBox"
+                            }
+                        },
+                        {
+                            "caption": "Remote prefix",
+                            "name": "RemotePrefix",
+                            "width": "125px",
+                            "add": "",
+                            "edit": {
+                                "type": "ValidationTextBox"
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "type": "Button",
+            "name": "CheckPortButton",
+            "caption": "Check MQTT port",
+            "onClick": "IPS_RequestAction($id, 'CheckPort', json_encode(['port' => $Port, 'allowLan' => $AllowLan]));"
+        },
         {
             "type": "Label",
-            "name": "OperationMessage",
+            "name": "PortMessage",
             "caption": ""
         },
         {
             "type": "Button",
-            "caption": "Install Mosquitto",
-            "onClick": "IPS_RequestAction($id, 'Install', 0);"
+            "name": "InstallAndStartButton",
+            "caption": "Install and start Mosquitto",
+            "onClick": "IPS_RequestAction($id, 'InstallAndStart', json_encode(['port' => $Port, 'allowLan' => $AllowLan]));"
+        },
+        {
+            "type": "Label",
+            "name": "OperationMessage",
+            "caption": ""
+        }
+    ],
+    "actions": [
+        {
+            "type": "PopupButton",
+            "caption": "Set bridge credentials",
+            "popup": {
+                "caption": "Credentials for the target broker",
+                "items": [
+                    {
+                        "type": "Label",
+                        "caption": "Save the bridge rule first. Leave both credential fields empty to remove the login for this bridge."
+                    },
+                    {
+                        "type": "ValidationTextBox",
+                        "name": "BridgeName",
+                        "caption": "Bridge name"
+                    },
+                    {
+                        "type": "ValidationTextBox",
+                        "name": "BridgeUsername",
+                        "caption": "Username"
+                    },
+                    {
+                        "type": "PasswordTextBox",
+                        "name": "BridgePassword",
+                        "caption": "Password"
+                    }
+                ],
+                "buttons": [
+                    {
+                        "caption": "Save credentials",
+                        "onClick": "IPS_RequestAction($id, 'SaveBridgeCredentials', json_encode(['name' => $BridgeName, 'username' => $BridgeUsername, 'password' => $BridgePassword]));"
+                    }
+                ]
+            }
+        },
+        {
+            "type": "PopupButton",
+            "caption": "Test MQTT connection",
+            "popup": {
+                "caption": "Test MQTT connection",
+                "items": [
+                    {
+                        "type": "Label",
+                        "caption": "Leave both fields empty to test anonymous access."
+                    },
+                    {
+                        "type": "ValidationTextBox",
+                        "name": "TestUsername",
+                        "caption": "Username"
+                    },
+                    {
+                        "type": "PasswordTextBox",
+                        "name": "TestPassword",
+                        "caption": "Password"
+                    }
+                ],
+                "buttons": [
+                    {
+                        "caption": "Test connection",
+                        "onClick": "IPS_RequestAction($id, 'TestConnection', json_encode(['username' => $TestUsername, 'password' => $TestPassword]));"
+                    }
+                ]
+            }
         },
         {
             "type": "PopupButton",
@@ -49,7 +244,7 @@
                 "buttons": [
                     {
                         "caption": "Save credentials",
-                        "onClick": "IPS_RequestAction($id, 'SaveCredentials', ['username' => $Username, 'password' => $Password]);"
+                        "onClick": "IPS_RequestAction($id, 'SaveCredentials', json_encode(['username' => $Username, 'password' => $Password]));"
                     }
                 ]
             }
@@ -68,6 +263,54 @@
             "type": "Button",
             "caption": "Refresh status",
             "onClick": "IPS_RequestAction($id, 'CheckBroker', 0);"
+        },
+        {
+            "type": "Button",
+            "name": "RepairButton",
+            "caption": "Repair Mosquitto",
+            "enabled": false,
+            "confirm": "Replace the broker program files with the version provided by this module? A running broker will restart.",
+            "onClick": "IPS_RequestAction($id, 'Repair', 0);"
+        },
+        {
+            "type": "Button",
+            "name": "UpdateButton",
+            "caption": "Update Mosquitto",
+            "enabled": false,
+            "confirm": "Install the newer version and start the broker?",
+            "onClick": "IPS_RequestAction($id, 'Update', 0);"
+        },
+        {
+            "type": "ExpansionPanel",
+            "name": "ErrorHistoryPanel",
+            "caption": "Error history",
+            "items": [
+                {
+                    "type": "List",
+                    "name": "ErrorHistory",
+                    "rowCount": 5,
+                    "add": false,
+                    "delete": false,
+                    "columns": [
+                        {
+                            "caption": "Time",
+                            "name": "time",
+                            "width": "155px"
+                        },
+                        {
+                            "caption": "Operation",
+                            "name": "action",
+                            "width": "180px"
+                        },
+                        {
+                            "caption": "Message",
+                            "name": "message",
+                            "width": "auto"
+                        }
+                    ],
+                    "values": []
+                }
+            ]
         }
     ],
     "status": [
@@ -84,7 +327,7 @@
         {
             "code": 201,
             "icon": "error",
-            "caption": "This version supports Windows x64 and Raspberry Pi OS."
+            "caption": "This version supports Windows x64, Raspberry Pi OS and SymOS (arm64)."
         },
         {
             "code": 202,
@@ -110,6 +353,16 @@
             "code": 206,
             "icon": "error",
             "caption": "The broker operation failed."
+        },
+        {
+            "code": 207,
+            "icon": "inactive",
+            "caption": "Broker maintenance is in progress."
+        },
+        {
+            "code": 208,
+            "icon": "error",
+            "caption": "The broker installation is incomplete. Use Repair."
         }
     ]
 }

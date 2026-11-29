@@ -2,5 +2,19 @@
 
 ## Neu
 
+- Zwei Mosquitto-Instanzen können ausgewählte Topics über eine native MQTT‑5-Bridge in einer oder beiden Richtungen austauschen. Topic-Präfixe und Zugangsdaten lassen sich je Ziel konfigurieren.
+- Die Instanz **MQTT 5 Client** sendet und empfängt MQTT‑5-Nachrichten mit QoS 0, 1 oder 2, Retain und MQTT‑5-Eigenschaften direkt in Symcon.
+- Die Instanz zeigt die letzten zehn Betriebsfehler mit Zeit, Aktion und Meldung in einer Fehlerhistorie.
+- Die Konsole kann Mosquitto reparieren und auf eine neuere geprüfte Version aktualisieren. Bei einem fehlgeschlagenen Start stellt das Modul die bisherige Broker-Version und MQTT-Datenbank wieder her.
+- Die Betriebsübersicht zeigt die Mosquitto-Version und den gespeicherten Autostart. Der MQTT-Verbindungstest unterscheidet einen nicht erreichbaren Port von einer abgelehnten Anmeldung.
 - Die Instanz **Mosquitto Broker** installiert unter Windows x64 einen lokalen MQTT-Broker und verwaltet Port, Netzwerkzugriff, Zugangsdaten, Start, Stopp und Autostart direkt aus der Symcon-Konsole.
 - Dieselbe Instanz kann Mosquitto auch auf Raspberry Pi OS mit `arm64` oder `armhf` installieren, konfigurieren und beim Start des Symcon-Dienstes automatisch starten.
+- Auf einer SymBox mit `arm64` lässt sich Mosquitto ebenfalls direkt aus der Symcon-Konsole installieren, konfigurieren, starten und stoppen. Autostart ist über die Instanz einstellbar.
+- Die Konsole installiert und startet Mosquitto mit einer Aktion, schlägt bei einem nicht verfügbaren MQTT-Port eine Alternative vor und zeigt die tatsächlich aktiven Anschlussdaten an.
+- Der Modulquellcode steht unter der PolyForm Noncommercial License 1.0.0.
+
+## Fixes
+
+- Unter Windows kann ein erhöhtes Administratorkonto das Vollbackup mit MQTT-Zugangsdaten und Datenbank erstellen. Beim Symcon-Start stellt das Modul den NTFS-Schutz der wiederhergestellten Dateien wieder her.
+- Portprüfung, Installation mit Start, Speichern von MQTT-Zugangsdaten und der MQTT-Verbindungstest lassen sich unter Symcon 9.0 über das Formular ausführen.
+- Unter Linux korrigiert Mosquitto beim Start die Dateirechte für Zugangsdaten und MQTT-Daten nach dem Einspielen eines Symcon-Vollbackups.

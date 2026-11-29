@@ -32,6 +32,27 @@ final class WindowsBroker extends Broker
         'NOTICE.md', 'epl-v20', 'edl-v10'
     ];
 
+    private const MANAGE_ACCESS = <<<'PS'
+$identities = @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique
+function Set-BrokerAccess($item) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected broker file type' }
+    if ($item.PSIsContainer) {
+        $security = New-Object System.Security.AccessControl.DirectorySecurity
+        $inheritance = 'ContainerInherit, ObjectInherit'
+    } else {
+        $security = New-Object System.Security.AccessControl.FileSecurity
+        $inheritance = 'None'
+    }
+    $security.SetAccessRuleProtection($true, $false)
+    foreach ($identity in $identities) {
+        $sid = New-Object System.Security.Principal.SecurityIdentifier($identity)
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $inheritance, 'None', 'Allow')
+        $security.AddAccessRule($rule)
+    }
+    $item.SetAccessControl($security)
+}
+PS;
+
     public static function isSupported(): bool
     {
         return PHP_OS_FAMILY === 'Windows'
@@ -48,15 +69,23 @@ final class WindowsBroker extends Broker
 
     public function stop(): void
     {
-        if (!is_file($this->directory . '/runtime/mosquitto.exe')) {
-            return;
-        }
-        $this->powershell(<<<'PS'
+        if (is_file($this->directory . '/runtime/mosquitto.exe')) {
+            $this->powershell(<<<'PS'
 if ($broker) {
     & (Join-Path $brokerDirectory 'runtime/mosquitto_signal.exe') -p $broker.Id shutdown
     if ($LASTEXITCODE -ne 0 -or !$broker.WaitForExit(6500)) { throw 'Shutdown failed' }
 }
 PS, false, 'The broker could not be stopped.');
+        }
+        // Mosquitto writes the database with a private ACL when it stops.
+        $this->restoreDataPermissions();
+    }
+
+    public function restoreDataPermissions(): void
+    {
+        if (is_dir($this->directory)) {
+            $this->prepareDirectory();
+        }
     }
 
     protected function runtimeFiles(): array
@@ -64,18 +93,62 @@ PS, false, 'The broker could not be stopped.');
         return self::RUNTIME_FILES;
     }
 
+    protected function firstAvailablePort(string $address, array $ports): ?int
+    {
+        // PHP streams use SO_REUSEADDR, which can bind to an occupied port on Windows.
+        $candidates = implode(',', $ports);
+        $script = <<<'PS'
+foreach ($port in $ports) {
+    $probe = New-Object System.Net.Sockets.TcpListener -ArgumentList $address, $port
+    $probe.ExclusiveAddressUse = $true
+    try {
+        $probe.Start()
+        $probe.LocalEndpoint.Port
+        break
+    } catch [Net.Sockets.SocketException] {
+        continue
+    } finally {
+        $probe.Stop()
+    }
+}
+PS;
+        $result = $this->runPowerShell(
+            "\$address = [Net.IPAddress]::Parse('$address')\n\$ports = @($candidates)\n$script",
+            true,
+            'Windows could not check MQTT port availability.',
+            false
+        );
+        return $result === '' ? null : (int) $result;
+    }
+
     protected function prepareDirectory(): void
     {
-        $this->powershell(<<<'PS'
-$security = New-Object System.Security.AccessControl.DirectorySecurity
-$security.SetAccessRuleProtection($true, $false)
-foreach ($identity in @([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Unique) {
-    $sid = New-Object System.Security.Principal.SecurityIdentifier($identity)
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
-    $security.AddAccessRule($rule)
+        $this->powershell(self::MANAGE_ACCESS . "\n" . <<<'PS'
+Set-BrokerAccess (Get-Item -LiteralPath $brokerDirectory -Force)
+foreach ($name in 'credentials', 'mosquitto.db', 'mosquitto.conf') {
+    $path = Join-Path $brokerDirectory $name
+    if (Test-Path -LiteralPath $path) {
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.PSIsContainer) { throw 'Unexpected broker file type' }
+        Set-BrokerAccess $item
+    }
 }
-(New-Object System.IO.DirectoryInfo($brokerDirectory)).SetAccessControl($security)
-PS);
+PS, false, 'Windows could not set broker file permissions.');
+    }
+
+    protected function protectCredentials(string $path): void
+    {
+        $name = str_replace("'", "''", basename($path));
+        $this->powershell(
+            self::MANAGE_ACCESS . "\nSet-BrokerAccess (Get-Item -LiteralPath (Join-Path \$brokerDirectory '$name') -Force)",
+            false,
+            'The MQTT credentials could not be saved.'
+        );
+    }
+
+    protected function protectConfiguration(string $path): void
+    {
+        $this->protectCredentials($path);
     }
 
     protected function extractRuntime(string $work, string $runtime): void
@@ -142,18 +215,25 @@ PS, true, 'Mosquitto could not start with the saved configuration.');
     ): string {
         $directory = str_replace("'", "''", str_replace('/', '\\', $this->directory));
         $bootstrap = <<<'PS'
-$ErrorActionPreference = 'Stop'
-$env:PSModulePath = Join-Path $PSHOME 'Modules'
 $executable = [IO.Path]::GetFullPath((Join-Path $brokerDirectory 'runtime/mosquitto.exe'))
 $broker = @(Get-Process -Name mosquitto -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $executable })
 if ($broker.Count -gt 1) { throw 'Multiple processes use the same broker executable' }
 $broker = $broker | Select-Object -First 1
 PS;
-        $encoded = base64_encode(mb_convert_encoding("\$brokerDirectory = '$directory'\n$bootstrap\n$script", 'UTF-16LE', 'UTF-8'));
+        return $this->runPowerShell("\$brokerDirectory = '$directory'\n$bootstrap\n$script", $capture, $error);
+    }
+
+    private function runPowerShell(string $script, bool $capture, string $error, bool $useBrokerDirectory = true): string
+    {
+        $bootstrap = <<<'PS'
+$ErrorActionPreference = 'Stop'
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
+PS;
+        $encoded = base64_encode(mb_convert_encoding("$bootstrap\n$script", 'UTF-16LE', 'UTF-8'));
         $systemRoot = getenv('SystemRoot') ?: 'C:\\Windows';
         return $this->run([
             $systemRoot . '/System32/WindowsPowerShell/v1.0/powershell.exe',
             '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
-        ], 15, $capture, '', $error);
+        ], 15, $capture, '', $error, $useBrokerDirectory ? $this->directory : $systemRoot);
     }
 }
