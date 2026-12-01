@@ -7,7 +7,7 @@
         },
         {
             "type": "Label",
-            "caption": "Set the broker host, port and TLS options in the associated Client Socket."
+            "caption": "Configure host, port and TLS in the connected MQTT 5 Socket."
         },
         {
             "type": "ValidationTextBox",
@@ -103,23 +103,6 @@
                     }
                 ]
             }
-        }
-    ],
-    "status": [
-        {
-            "code": 201,
-            "icon": "inactive",
-            "caption": "Waiting for the MQTT 5 connection."
-        },
-        {
-            "code": 202,
-            "icon": "error",
-            "caption": "MQTT 5 connection failed. See the Connection variable."
-        },
-        {
-            "code": 203,
-            "icon": "error",
-            "caption": "Check the MQTT 5 client settings."
         }
     ]
 }

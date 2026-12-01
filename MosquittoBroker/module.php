@@ -7,12 +7,18 @@ use Burki24\MosquittoBroker\Broker;
 use Burki24\MosquittoBroker\LinuxBroker;
 use Burki24\MosquittoBroker\PortUnavailableException;
 use Burki24\MosquittoBroker\WindowsBroker;
+use Burki24\SymconModuleHelper\DebugFlowHelper;
 
 require_once __DIR__ . '/LinuxBroker.php';
 require_once __DIR__ . '/WindowsBroker.php';
+if (!trait_exists(DebugFlowHelper::class, false)) {
+    require_once __DIR__ . '/../libs/helper/DebugFlowHelper.php';
+}
 
 class MosquittoBroker extends IPSModuleStrict
 {
+    use DebugFlowHelper;
+
     private const NOT_SUPPORTED = 201;
     private const NOT_INSTALLED = 202;
     private const INSTALLING = 203;
@@ -22,14 +28,78 @@ class MosquittoBroker extends IPSModuleStrict
     private const MAINTAINING = 207;
     private const INCOMPLETE_INSTALLATION = 208;
     private const ERROR_HISTORY_LIMIT = 10;
+    private const SERVICE_ADOPTION_LOCK = 'MosquittoBroker.ServiceAdoption';
 
     public function Create(): void
+    {
+        $this->DebugFlowCall(__FUNCTION__, __LINE__, fn () => $this->registerConfiguration(), true);
+    }
+
+    public function ApplyChanges(): void
+    {
+        $this->DebugFlowCall(__FUNCTION__, __LINE__, fn () => $this->applyConfiguration(), true);
+    }
+
+    public function GetConfigurationForm(): string
+    {
+        return $this->DebugFlowCall(__FUNCTION__, __LINE__, fn (): string => $this->configurationForm());
+    }
+
+    public function MessageSink(int $TimeStamp, int $SenderID, int $Message, array $Data): void
+    {
+        $this->DebugFlowCall(__FUNCTION__, __LINE__, fn () => $this->handleMessage($TimeStamp, $SenderID, $Message, $Data), true, ['SymconMeldung' => $Message]);
+    }
+
+    public function Destroy(): void
+    {
+        $this->DebugFlowCall(__FUNCTION__, __LINE__, function (): void
+        {
+            $this->stopForShutdown();
+            parent::Destroy();
+        }, true);
+    }
+
+    public function RequestAction(string $Ident, #[SensitiveParameter] mixed $Value): void
+    {
+        $action = in_array($Ident, [
+            'InspectWindowsBroker', 'InspectRaspberryPiBroker', 'InspectSymOsBroker', 'AdoptWindowsBroker', 'AdoptRaspberryPiBroker',
+            'AdoptSymOsBroker', 'Install', 'InstallAndStart', 'RunInstall', 'Repair', 'Update', 'RunMaintenance', 'CheckPort', 'TestConnection',
+            'SaveCredentials', 'SaveBridgeCredentials', 'Start', 'StartOnBoot', 'Stop', 'CheckBroker'
+        ], true) ? $Ident : 'Unbekannt';
+        $this->DebugFlowCall(__FUNCTION__, __LINE__, fn () => $this->executeAction($Ident, $Value), true, ['Aktion' => $action]);
+    }
+
+    protected function broker(): ?Broker
+    {
+        $directory = rtrim(IPS_GetKernelDir(), '/\\') . '/MosquittoBroker/' . $this->InstanceID;
+        $bridges = $this->ReadPropertyString('Bridges');
+        $credentials = $this->ReadAttributeString('BridgeCredentials');
+        if (WindowsBroker::isSupported()) {
+            return new WindowsBroker($directory, $bridges, $credentials);
+        }
+        if (PHP_OS_FAMILY === 'Linux') {
+            [$platform, $architecture] = $this->linuxTarget();
+            if (LinuxBroker::isSupported($platform, $architecture)) {
+                return new LinuxBroker($directory, $architecture, $bridges, $credentials, $platform);
+            }
+        }
+        return null;
+    }
+
+    protected function linuxTarget(): array
+    {
+        // A 64-bit kernel can host a 32-bit Symcon installation.
+        return [IPS_GetKernelPlatform(), IPS_GetKernelArchitecture()];
+    }
+
+    private function registerConfiguration(): void
     {
         parent::Create();
         $this->RegisterPropertyInteger('Port', 1883);
         $this->RegisterPropertyBoolean('AllowLan', false);
         $this->RegisterPropertyBoolean('AutoStart', false);
         $this->RegisterPropertyString('Bridges', '[]');
+        $this->RegisterPropertyString('SymOSImportFolder', 'Broker');
         $this->RegisterAttributeString('BridgeCredentials', '{}');
         $this->RegisterAttributeBoolean('StartAfterInstall', false);
         $this->RegisterAttributeString('MaintenanceAction', '');
@@ -41,7 +111,7 @@ class MosquittoBroker extends IPSModuleStrict
         $this->RegisterMessage(0, IPS_KERNELSHUTDOWN);
     }
 
-    public function ApplyChanges(): void
+    private function applyConfiguration(): void
     {
         parent::ApplyChanges();
         if (IPS_GetKernelRunlevel() === KR_READY) {
@@ -49,7 +119,7 @@ class MosquittoBroker extends IPSModuleStrict
         }
     }
 
-    public function GetConfigurationForm(): string
+    private function configurationForm(): string
     {
         $form = json_decode(file_get_contents(__DIR__ . '/form.json'), true, 512, JSON_THROW_ON_ERROR);
         $broker = $this->broker();
@@ -64,6 +134,31 @@ class MosquittoBroker extends IPSModuleStrict
                     break;
                 case 'InstallAndStartButton':
                     $field['visible'] = $broker !== null && $version === null && !$broker->hasRuntime();
+                    break;
+                case 'AdoptionPanel':
+                    $adoption = $this->adoptionBroker($broker);
+                    $field['visible'] = $adoption !== null && $adoption->adoptionAvailable();
+                    $field['items'][1]['caption'] = $this->GetBuffer('AdoptionPreview');
+                    $field['items'][2]['enabled'] = $this->GetBuffer('AdoptionToken') !== '';
+                    if ($adoption instanceof LinuxBroker && $adoption->adoptsPortableBroker()) {
+                        $field['caption'] = 'Adopt existing SymOS broker';
+                        $field['items'][0]['caption'] = 'Check the SymOS broker source';
+                        $field['items'][0]['onClick'] = 'IPS_RequestAction($id, \'InspectSymOsBroker\', $SymOSImportFolder);';
+                        $field['items'][2]['popup']['caption'] = $field['caption'];
+                        $field['items'][2]['popup']['items'][0]['caption'] = 'The old broker is stopped and its original autostart is disabled.';
+                        $field['items'][2]['popup']['buttons'][0]['onClick'] = 'IPS_RequestAction($id, \'AdoptSymOsBroker\', $AdoptionConfirmed);';
+                        array_unshift($field['items'], [
+                            'type'    => 'ValidationTextBox', 'name' => 'SymOSImportFolder',
+                            'caption' => 'Source folder under MosquittoImport'
+                        ]);
+                    } elseif ($adoption instanceof LinuxBroker) {
+                        $field['caption'] = 'Adopt existing Raspberry Pi broker';
+                        $field['items'][0]['caption'] = 'Check Raspberry Pi Mosquitto service';
+                        $field['items'][0]['onClick'] = 'IPS_RequestAction($id, \'InspectRaspberryPiBroker\', 0);';
+                        $field['items'][2]['popup']['caption'] = $field['caption'];
+                        $field['items'][2]['popup']['items'][0]['caption'] = 'Stop the original Raspberry Pi service and let this instance manage the broker.';
+                        $field['items'][2]['popup']['buttons'][0]['onClick'] = 'IPS_RequestAction($id, \'AdoptRaspberryPiBroker\', $AdoptionConfirmed);';
+                    }
                     break;
             }
         }
@@ -85,9 +180,9 @@ class MosquittoBroker extends IPSModuleStrict
         return json_encode($form, JSON_THROW_ON_ERROR);
     }
 
-    public function MessageSink(int $TimeStamp, int $SenderID, int $Message, array $Data): void
+    private function handleMessage(int $timestamp, int $sender, int $Message, array $data): void
     {
-        parent::MessageSink($TimeStamp, $SenderID, $Message, $Data);
+        parent::MessageSink($timestamp, $sender, $Message, $data);
         $broker = $this->broker();
         if ($broker === null) {
             return;
@@ -100,13 +195,7 @@ class MosquittoBroker extends IPSModuleStrict
         }
     }
 
-    public function Destroy(): void
-    {
-        $this->stopForShutdown();
-        parent::Destroy();
-    }
-
-    public function RequestAction(string $Ident, #[SensitiveParameter] mixed $Value): void
+    private function executeAction(string $Ident, #[SensitiveParameter] mixed $Value): void
     {
         if (is_string($Value) && in_array($Ident, ['CheckPort', 'InstallAndStart', 'TestConnection', 'SaveCredentials', 'SaveBridgeCredentials'], true)) {
             $parameters = json_decode($Value, true);
@@ -140,8 +229,64 @@ class MosquittoBroker extends IPSModuleStrict
                 }
                 return;
             }
+            $adoption = $this->adoptionBroker($broker);
+            if ($adoption !== null && $adoption->hasPendingAdoption()) {
+                $this->withServiceAdoptionLock($adoption->recoverAdoption(...));
+            }
             $broker->recoverMaintenance();
             switch ($Ident) {
+                case 'InspectWindowsBroker':
+                case 'InspectRaspberryPiBroker':
+                case 'InspectSymOsBroker':
+                    if ($adoption === null) {
+                        throw new RuntimeException('Broker adoption is unavailable on this platform.');
+                    }
+                    $this->SetBuffer('AdoptionToken', '');
+                    $this->UpdateFormField('AdoptButton', 'enabled', false);
+                    $sourceName = $this->ReadPropertyString('SymOSImportFolder');
+                    $portable = $adoption instanceof LinuxBroker && $adoption->adoptsPortableBroker();
+                    if ($portable && $Value !== $sourceName) {
+                        throw new RuntimeException('Save the SymOS source folder before checking it.');
+                    }
+                    $source = $adoption instanceof LinuxBroker ? $adoption->inspectAdoption($sourceName) : $adoption->inspectAdoption();
+                    $autoStart = $source['mode'] === 'Auto';
+                    $lan = $this->Translate($source['allowLan'] ? 'LAN access on' : 'LAN access off');
+                    $preview = $portable ? sprintf(
+                        $this->Translate('Mosquitto %s · Port %d · %s. Save the port and network access, then confirm adoption.'),
+                        $source['version'],
+                        $source['port'],
+                        $lan
+                    ) : sprintf(
+                        $this->Translate('Mosquitto %s · Port %d · %s · %s. Save these settings in this instance, then confirm adoption.'),
+                        $source['version'],
+                        $source['port'],
+                        $lan,
+                        $this->Translate($autoStart ? 'Autostart on' : 'Autostart off')
+                    );
+                    $this->SetBuffer('AdoptionToken', $source['token']);
+                    $this->SetBuffer('AdoptionPreview', $preview);
+                    $this->UpdateFormField('AdoptionPreview', 'caption', $preview);
+                    $this->UpdateFormField('AdoptButton', 'enabled', true);
+                    return;
+
+                case 'AdoptWindowsBroker':
+                case 'AdoptRaspberryPiBroker':
+                case 'AdoptSymOsBroker':
+                    if ($adoption === null || !$adoption->adoptionAvailable()) {
+                        throw new RuntimeException('Adoption requires a fresh Mosquitto Broker instance.');
+                    }
+                    if ($Value !== true || $this->GetBuffer('AdoptionToken') === '') {
+                        throw new RuntimeException('Check the local broker and confirm that its service may be stopped.');
+                    }
+                    if ($this->GetTimerInterval('Install') > 0) {
+                        echo $this->Translate('Another broker operation is in progress.');
+                        return;
+                    }
+                    $this->WriteAttributeString('MaintenanceAction', $Ident);
+                    $this->SetStatus(self::MAINTAINING);
+                    $this->SetTimerInterval('Maintenance', 100);
+                    return;
+
                 case 'Install':
                 case 'InstallAndStart':
                     if ($this->GetTimerInterval('Install') > 0) {
@@ -213,6 +358,18 @@ class MosquittoBroker extends IPSModuleStrict
                     $this->SetTimerInterval('Maintenance', 0);
                     $operation = $this->ReadAttributeString('MaintenanceAction');
                     $this->WriteAttributeString('MaintenanceAction', '');
+                    if (in_array($operation, ['AdoptWindowsBroker', 'AdoptRaspberryPiBroker', 'AdoptSymOsBroker'], true) && $adoption !== null) {
+                        $token = $this->GetBuffer('AdoptionToken');
+                        $this->SetBuffer('AdoptionToken', '');
+                        $this->SetBuffer('AdoptionPreview', '');
+                        $this->UpdateFormField('AdoptButton', 'enabled', false);
+                        $settings = [$token, $this->ReadPropertyInteger('Port'), $this->ReadPropertyBoolean('AllowLan'), $this->ReadPropertyBoolean('AutoStart')];
+                        if ($adoption instanceof LinuxBroker) {
+                            $settings[] = $this->ReadPropertyString('SymOSImportFolder');
+                        }
+                        $this->withServiceAdoptionLock(fn () => $adoption->adopt(...$settings));
+                        break;
+                    }
                     if (!in_array($operation, ['Repair', 'Update'], true)) {
                         break;
                     }
@@ -226,6 +383,9 @@ class MosquittoBroker extends IPSModuleStrict
                         throw new RuntimeException('Enter a valid MQTT port.');
                     }
                     $owned = $broker->checkPort($port, $allowLan);
+                    $this->DebugFlowEvent(__FUNCTION__, __LINE__, 'EMPFANG', $owned ? 'Mosquitto nutzt den Port bereits.' : 'Der MQTT-Port ist frei.', [
+                        'Port' => $port, 'Netzwerkzugriff' => $allowLan
+                    ]);
                     $message = $owned ? 'MQTT port %d is in use by this broker.' : 'MQTT port %d is available.';
                     $this->UpdateFormField('PortMessage', 'caption', sprintf($this->Translate($message), $port));
                     return;
@@ -236,7 +396,9 @@ class MosquittoBroker extends IPSModuleStrict
                     if (!is_string($username) || !is_string($password)) {
                         throw new RuntimeException('Enter valid MQTT test credentials or leave both fields empty.');
                     }
-                    echo $this->Translate($broker->testConnection($username, $password));
+                    $testResult = $broker->testConnection($username, $password);
+                    $this->DebugFlowEvent(__FUNCTION__, __LINE__, 'EMPFANG', 'Der MQTT-Verbindungstest hat geantwortet.');
+                    echo $this->Translate($testResult);
                     return;
 
                 case 'SaveCredentials':
@@ -289,7 +451,13 @@ class MosquittoBroker extends IPSModuleStrict
             }
             $this->updateStatus($broker, $Ident === 'CheckBroker');
         } catch (Throwable $error) {
+            $this->DebugFlowException(__FUNCTION__, __LINE__, $error);
             $message = $this->operationMessage($error);
+            if (in_array($Ident, ['InspectWindowsBroker', 'InspectRaspberryPiBroker', 'InspectSymOsBroker'], true)) {
+                $this->SetBuffer('AdoptionPreview', $message);
+                $this->UpdateFormField('AdoptionPreview', 'caption', $message);
+                return;
+            }
             if ($Ident === 'CheckPort') {
                 $this->UpdateFormField('PortMessage', 'caption', $message);
                 return;
@@ -311,29 +479,6 @@ class MosquittoBroker extends IPSModuleStrict
         } finally {
             IPS_SemaphoreLeave($lock);
         }
-    }
-
-    protected function broker(): ?Broker
-    {
-        $directory = rtrim(IPS_GetKernelDir(), '/\\') . '/MosquittoBroker/' . $this->InstanceID;
-        $bridges = $this->ReadPropertyString('Bridges');
-        $credentials = $this->ReadAttributeString('BridgeCredentials');
-        if (WindowsBroker::isSupported()) {
-            return new WindowsBroker($directory, $bridges, $credentials);
-        }
-        if (PHP_OS_FAMILY === 'Linux') {
-            [$platform, $architecture] = $this->linuxTarget();
-            if (LinuxBroker::isSupported($platform, $architecture)) {
-                return new LinuxBroker($directory, $architecture, $bridges, $credentials);
-            }
-        }
-        return null;
-    }
-
-    protected function linuxTarget(): array
-    {
-        // A 64-bit kernel can host a 32-bit Symcon installation.
-        return [IPS_GetKernelPlatform(), IPS_GetKernelArchitecture()];
     }
 
     private function saveBridgeCredentials(#[SensitiveParameter] mixed $value): void
@@ -365,6 +510,9 @@ class MosquittoBroker extends IPSModuleStrict
         $this->UpdateFormField('OperationMessage', 'caption', '');
         $version = $broker->installedVersion();
         $running = $broker->isRunning();
+        $this->DebugFlowEvent(__FUNCTION__, __LINE__, 'AKTION', 'Den tatsächlichen Broker-Zustand ermittelt.', [
+            'Läuft' => $running, 'Version' => $version
+        ]);
         if ($monitor && !$running && $this->GetTimerInterval('CheckBroker') > 0) {
             $this->rememberError('CheckBroker', $this->Translate('Mosquitto stopped unexpectedly.'));
         }
@@ -397,6 +545,10 @@ class MosquittoBroker extends IPSModuleStrict
         $this->UpdateFormField('InstallAndStartButton', 'visible', $version === null && !$broker->hasRuntime());
         $this->UpdateFormField('RepairButton', 'enabled', $broker->canRepair($version));
         $this->UpdateFormField('UpdateButton', 'enabled', $broker->canUpdate($version));
+        $adoption = $this->adoptionBroker($broker);
+        if ($adoption !== null) {
+            $this->UpdateFormField('AdoptionPanel', 'visible', $adoption->adoptionAvailable());
+        }
     }
 
     private function activeConnectionCaption(?Broker $broker): string
@@ -464,6 +616,9 @@ class MosquittoBroker extends IPSModuleStrict
             'Stop'                                     => 'Stop',
             'Repair'                                   => 'Repair Mosquitto',
             'Update'                                   => 'Update Mosquitto',
+            'AdoptWindowsBroker'                       => 'Adopt existing Windows broker',
+            'AdoptRaspberryPiBroker'                   => 'Adopt existing Raspberry Pi broker',
+            'AdoptSymOsBroker'                         => 'Adopt existing SymOS broker',
             'SaveCredentials'                          => 'Save credentials',
             'Configuration'                            => 'Configuration',
             default                                    => 'Broker status'
@@ -520,6 +675,23 @@ class MosquittoBroker extends IPSModuleStrict
     private function lockName(): string
     {
         return 'MosquittoBroker.' . $this->InstanceID;
+    }
+
+    private function adoptionBroker(?Broker $broker): WindowsBroker|LinuxBroker|null
+    {
+        return $broker instanceof WindowsBroker || ($broker instanceof LinuxBroker && $broker->supportsAdoption()) ? $broker : null;
+    }
+
+    private function withServiceAdoptionLock(callable $operation): void
+    {
+        if (!IPS_SemaphoreEnter(self::SERVICE_ADOPTION_LOCK, 5000)) {
+            throw new RuntimeException('Another broker operation is in progress.');
+        }
+        try {
+            $operation();
+        } finally {
+            IPS_SemaphoreLeave(self::SERVICE_ADOPTION_LOCK);
+        }
     }
 
 }

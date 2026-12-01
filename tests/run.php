@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 use Burki24\MosquittoBroker\Broker;
 use Burki24\MosquittoBroker\LinuxBroker;
+use Burki24\MosquittoBroker\RaspberryPiAdoptionConfiguration;
+use Burki24\MosquittoBroker\SymOsAdoptionSource;
+use Burki24\MosquittoBroker\WindowsAdoptionConfiguration;
 use Burki24\MosquittoBroker\WindowsBroker;
 
 require_once __DIR__ . '/stubs/autoload.php';
@@ -19,6 +22,111 @@ function check(bool $result, string $description): void
 function statusIs(int $instance, int $status): bool
 {
     return IPS_GetInstance($instance)['InstanceStatus'] === $status;
+}
+
+function checkWindowsAdoptionConfiguration(): void
+{
+    $configuration = <<<'CONF'
+# Settings from the existing Windows service.
+listener 1884 0.0.0.0
+protocol mqtt
+allow_anonymous false
+plugin C:\Program Files\mosquitto\mosquitto_password_file.dll
+plugin_opt_password_file C:\ProgramData\Mosquitto\data\users.txt
+persistence true
+persistence_location C:\ProgramData\Mosquitto\data\
+persistence_file state.db
+CONF;
+    $sourceDirectory = 'C:/Program Files/mosquitto';
+    check(WindowsAdoptionConfiguration::read($configuration, $sourceDirectory) === [
+        'port'        => 1884,
+        'allowLan'    => true,
+        'database'    => 'C:/ProgramData/Mosquitto/data/state.db',
+        'credentials' => 'C:/ProgramData/Mosquitto/data/users.txt'
+    ], 'The Windows service configuration did not preserve the listener, credentials and database.');
+    foreach ([
+        $configuration . "\nlistener 1885 127.0.0.1",
+        $configuration . "\ninclude_dir C:\\custom",
+        str_replace('C:\Program Files\mosquitto', 'C:\Other', $configuration),
+        str_replace('allow_anonymous false', 'allow_anonymous true', $configuration),
+        str_replace('state.db', 'NUL.txt', $configuration),
+        str_replace('persistence true', 'persistence false', $configuration),
+        str_replace('C:\ProgramData\Mosquitto\data', '//server/share', $configuration)
+    ] as $unsupported) {
+        try {
+            WindowsAdoptionConfiguration::read($unsupported, $sourceDirectory);
+        } catch (RuntimeException) {
+            continue;
+        }
+        check(false, 'An unsupported Windows broker configuration was accepted.');
+    }
+}
+
+function checkRaspberryPiAdoptionConfiguration(): void
+{
+    $main = <<<'CONF'
+pid_file /run/mosquitto/mosquitto.pid
+persistence true
+persistence_location /var/lib/mosquitto/
+log_dest file /var/log/mosquitto/mosquitto.log
+include_dir /etc/mosquitto/conf.d
+CONF;
+    $listener = "listener 18844\nsocket_domain ipv4\nallow_anonymous false\npassword_file /etc/mosquitto/passwd";
+    check(RaspberryPiAdoptionConfiguration::parse($main, [$listener]) === [
+        'port'        => 18844,
+        'allowLan'    => true,
+        'database'    => '/var/lib/mosquitto/mosquitto.db',
+        'credentials' => '/etc/mosquitto/passwd'
+    ], 'The Raspberry Pi configuration did not preserve its listener, credentials and database.');
+    check(
+        RaspberryPiAdoptionConfiguration::parse($main, ["listener 18845 127.0.0.1\nallow_anonymous true"])['allowLan'] === false,
+        'A local anonymous Raspberry Pi listener must remain loopback-only.'
+    );
+    foreach ([
+        $listener . "\nlistener 18845 127.0.0.1",
+        $listener . "\ninclude_dir /tmp",
+        $listener . "\ncertfile /etc/mosquitto/other.crt",
+        str_replace('/etc/mosquitto/passwd', '/etc/shadow', $listener),
+        str_replace('allow_anonymous false', 'allow_anonymous true', $listener),
+        str_replace('socket_domain ipv4', 'socket_domain ipv6', $listener)
+    ] as $unsupported) {
+        try {
+            RaspberryPiAdoptionConfiguration::parse($main, [$unsupported]);
+        } catch (RuntimeException) {
+            continue;
+        }
+        check(false, 'An unsupported Raspberry Pi broker configuration was accepted.');
+    }
+}
+
+function checkSymOsAdoptionConfiguration(): void
+{
+    $config = <<<'CONF'
+listener 18884 127.0.0.1
+protocol mqtt
+persistence true
+persistence_location data/
+allow_anonymous false
+plugin runtime-arm64/usr/lib/mosquitto_password_file.so
+plugin_opt_password_file credentials
+CONF;
+    check(SymOsAdoptionSource::parse($config) === [
+        'port' => 18884, 'allowLan' => false, 'database' => 'data/mosquitto.db', 'credentials' => 'credentials'
+    ], 'The SymOS broker settings were not preserved.');
+    foreach ([
+        $config . "\nlistener 18885 127.0.0.1",
+        $config . "\ninclude_dir ./config",
+        str_replace('data/', '../data/', $config),
+        str_replace('plugin_opt_password_file credentials', 'plugin_opt_password_file /etc/shadow', $config),
+        str_replace('mosquitto_password_file.so', 'different.so', $config)
+    ] as $unsupported) {
+        try {
+            SymOsAdoptionSource::parse($unsupported);
+        } catch (RuntimeException) {
+            continue;
+        }
+        check(false, 'An unsupported SymOS broker configuration was accepted.');
+    }
 }
 
 function mqttConnectionTest(int $instance, string $username = '', #[SensitiveParameter] string $password = ''): string
@@ -105,9 +213,17 @@ $root = dirname(__DIR__);
 $modulePath = $root . '/MosquittoBroker';
 $module = json_decode(file_get_contents($modulePath . '/module.json'), true, 512, JSON_THROW_ON_ERROR);
 require_once $modulePath . '/BridgeConfiguration.php';
+require_once $modulePath . '/WindowsAdoptionConfiguration.php';
+require_once $modulePath . '/RaspberryPiAdoptionConfiguration.php';
+require_once $modulePath . '/SymOsAdoptionSource.php';
 checkMqtt5Protocol();
 checkBridgeConfiguration();
+checkWindowsAdoptionConfiguration();
+checkRaspberryPiAdoptionConfiguration();
+checkSymOsAdoptionConfiguration();
 $library = json_decode(file_get_contents($root . '/library.json'), true, 512, JSON_THROW_ON_ERROR);
+IPS\Kernel::reset();
+checkMqtt5Debug($root . '/Mqtt5Client', $library['id']);
 IPS\Kernel::reset();
 IPS\ModuleLoader::loadSingleModule($modulePath, $library['id']);
 
@@ -246,6 +362,10 @@ check($historyRows() === [], 'A new instance must have an empty error history.')
 check($initialForm['BrokerOverview']['caption'] === 'Mosquitto is not installed. · Autostart off', 'The initial overview must show the installation and autostart state.');
 check($initialForm['ActiveConnection']['caption'] === 'No active MQTT connection.', 'A fresh instance must show that it has no active connection.');
 check(isset($initialForm['Port'], $initialForm['AllowLan'], $initialForm['CheckPortButton'], $initialForm['InstallAndStartButton']), 'The port settings and their buttons must share one Symcon form scope.');
+check(
+    $initialForm['AdoptionPanel']['visible'] === (WindowsBroker::isSupported() || in_array($interface->linuxTarget()[0], ['Raspberry Pi', 'SymBox'], true)),
+    'Broker adoption must be offered on supported Windows, Raspberry Pi and SymBox platforms.'
+);
 check(IPS_GetProperty($instance, 'Port') === 1883, 'The default MQTT port is incorrect.');
 check(!IPS_GetProperty($instance, 'AllowLan') && !IPS_GetProperty($instance, 'AutoStart'), 'LAN access or autostart is enabled by default.');
 

@@ -1,13 +1,19 @@
 # MQTT 5 Client
 
-Der MQTT‑5-Klient sendet und empfängt Nachrichten direkt in Symcon. Die Instanz benötigt Symcon ab 9.0 und pro Verbindung einen eigenen **Client Socket**. Der Client Socket übernimmt TCP und bei Bedarf TLS. Die MQTT‑5-Sitzung führt das Modul.
+Der MQTT‑5-Klient sendet und empfängt Nachrichten in Symcon ab 9.0. Die Instanz ist ein Splitter und verwendet einen verbundenen [MQTT 5 Socket](../Mqtt5Socket/README.md) als I/O.
 
 ## Einrichtung
 
-1. Lege eine Instanz **MQTT 5 Client** an. Öffne den zugeordneten **Client Socket** und trage Host und Port des Brokers ein. Für einen lokalen Mosquitto-Broker sind das standardmäßig `127.0.0.1` und `1883`. Aktiviere TLS im Client Socket, wenn der Zielbroker es verwendet. Öffne den Socket und übernimm die Einstellungen.
-2. Trage im MQTT‑5-Klienten bei Bedarf die Zugangsdaten ein. Wenn die Client-ID leer bleibt, erzeugt die Instanz eine eigene.
-3. Füge unter **Abonnements** je Topic-Filter eine Zeile hinzu und wähle QoS 0, 1 oder 2. **Eigene Nachrichten ausblenden** aktiviert die MQTT‑5-Option *No Local* für dieses Abonnement.
-4. Aktiviere den Klienten und übernimm die Änderungen. Die Variable **Verbindung** zeigt den Sitzungsstatus. Nach einer Unterbrechung verbindet sich der Klient erneut und abonniert die Filter wieder.
+1. Lege eine Instanz **MQTT 5 Client** an und verbinde sie mit einer Instanz **MQTT 5 Socket**. Die Verwaltungskonsole bietet den Socket als übergeordnete Instanz an. Trage im Socket Host, Port und gegebenenfalls TLS-Optionen ein. Für einen lokalen Mosquitto-Broker sind `127.0.0.1` und `1883` üblich. Aktiviere den Socket und übernimm seine Einstellungen.
+2. Trage im **MQTT 5 Client** bei Bedarf MQTT-Benutzername und Passwort ein. Wenn die Client-ID leer bleibt, erzeugt die Instanz eine eigene.
+3. Füge unter **Abonnements** je Topic-Filter eine Zeile hinzu und wähle QoS 0, 1 oder 2. Der Filter `beispiel` empfängt nur Nachrichten auf genau diesem Topic. Mit `beispiel/#` empfängst du auch dessen Untertopics. Ein führender Schrägstrich gehört zum Topic und muss mit den gesendeten Topics übereinstimmen. **Eigene Nachrichten ausblenden** aktiviert die MQTT‑5-Option *No Local* für dieses Abonnement.
+4. Aktiviere den Klienten und übernimm die Änderungen. Die Variable **Verbindung** zeigt den Sitzungsstatus und Fehlermeldungen. Nach einer Unterbrechung startet der Socket die Verbindung erneut und der Klient abonniert die Filter wieder.
+
+### Bestehende Instanzen umstellen
+
+Öffne die vorhandene Klienteninstanz und wähle unter **Gateway** einen **MQTT 5 Socket**. Wenn du dabei einen neuen Socket anlegst, schlägt Symcon die bisherigen Host-, Port- und TLS-Einstellungen des Klienten vor. Prüfe die Werte, trage bei Bedarf das Passwort des privaten TLS-Schlüssels erneut ein und aktiviere den Socket. MQTT-Zugangsdaten, Client-ID und Abonnements bleiben im Klienten gespeichert.
+
+Wenn deine Installation noch einen nativen **Client Socket** aus einer älteren Entwicklungsversion verwendet, übertrage dessen Verbindungsdaten in den **MQTT 5 Socket**.
 
 ## Nachrichten senden und auswerten
 
@@ -25,11 +31,12 @@ MOSQ5_Publish($instanceID, 'haus/anfrage', '{"status":true}', 1, false, $propert
 
 Unterstützte Eigenschaften beim Senden sind `PayloadFormatIndicator`, `MessageExpiryInterval`, `ContentType`, `ResponseTopic`, `CorrelationData` und `UserProperties`. Eigenschaften ohne Werte übergibst du als `{}`. `CorrelationData` wird als Base64 übergeben. `UserProperties` ist eine Liste aus Name-Wert-Paaren. Damit bleiben auch gleichnamige Einträge erhalten.
 
-- **Letzte Nachricht** enthält ein JSON-Objekt mit `Topic`, `PayloadBase64`, `QoS`, `Retain`, `Duplicate`, `Properties` und `ReceivedAt`. Der Base64-Payload lässt sich mit `base64_decode($message['PayloadBase64'], true)` in Text oder Binärdaten zurückwandeln. Ein Symcon-Ereignis bei Variablenaktualisierung oder ein verbundenes Modul kann die Nachrichten verarbeiten. Das Datenpaket für untergeordnete Module verwendet die DataID `{8EF6815F-42F3-4259-8D45-85C1DCDB028E}` und dieselben Felder.
+- **Letzte Nachricht** enthält `Topic`, `QoS`, `Retain`, `Duplicate`, `Properties` und `ReceivedAt`. Text und JSON stehen als UTF‑8-String in `Payload`. Binäre Nutzdaten stehen in `PayloadHex` und lassen sich mit `hex2bin()` zurückwandeln. Skripte und Module, die bisher `PayloadBase64` ausgewertet haben, müssen das passende neue Feld lesen. Die DataID `{8EF6815F-42F3-4259-8D45-85C1DCDB028E}` enthält dieselben Felder. Erreicht das JSON die Symcon-Stringgrenze von 1 MiB, erhält ein verbundenes Modul die vollständige Nachricht und die Statusvariable behält ihren letzten Wert.
+- Für Kindmodule mit der nativen MQTT-Datenschnittstelle unterstützt der Splitter die Symcon-Datenpakete für PUBLISH in beiden Richtungen. Dieses Format überträgt binäre Nutzdaten als Hex im Feld `Payload`. Module mit einer fest vorgegebenen Gateway-Liste müssen den **MQTT 5 Client** als Gateway zulassen.
 - **Abo-Bestätigungen** zeigt die MQTT‑5-Reason-Codes nach Topic-Filter. Die Werte 0, 1 und 2 geben die vom Broker zugewiesene QoS-Stufe an.
 - **Sendebestätigung** zeigt bei QoS 1 und 2 die Paket-ID und den MQTT‑5-Reason-Code. `MOSQ5_Publish` gibt diese Paket-ID zurück. Bei QoS 0 liefert die Funktion 0 zurück.
 
-Der Klient startet bei jeder Verbindung mit einer neuen Sitzung. Nachrichten und Bestätigungen, die bei einem Verbindungsabbruch noch ausstehen, werden über diese Sitzungsgrenze hinweg verworfen. Der Klient unterstützt Pakete bis 1 MiB und die Anmeldung mit Benutzername und Passwort. Erweiterte Authentifizierung, Topic Aliases und Last Will sind in dieser Ausbaustufe nicht verfügbar. Die in Symcon hinterlegten Zugangsdaten sind Bestandteil der Instanzeinstellungen und damit der Datensicherung.
+Der Klient startet bei jeder Verbindung mit einer neuen Sitzung. Nachrichten und Bestätigungen, die bei einem Verbindungsabbruch noch ausstehen, werden über diese Sitzungsgrenze hinweg verworfen. Der Empfang unterstützt MQTT-Pakete bis 1 MiB. Der I/O-Sendepuffer nimmt insgesamt bis zu 240 KiB MQTT-Paketdaten auf. Erweiterte Authentifizierung, Topic Aliases und Last Will sind in dieser Ausbaustufe nicht verfügbar. Die MQTT-Zugangsdaten sind Bestandteil der Instanzeinstellungen und damit der Datensicherung.
 
 ## Lizenz
 

@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 use Burki24\MosquittoBroker\BridgeConfiguration;
+use Burki24\MosquittoBroker\Mqtt5\DataFlow;
 use Burki24\MosquittoBroker\Mqtt5\Packet;
 use Burki24\MosquittoBroker\Mqtt5\Session;
 
+require_once __DIR__ . '/../libs/Mqtt5DataFlow.php';
 require_once __DIR__ . '/../Mqtt5Client/Packet.php';
 require_once __DIR__ . '/../Mqtt5Client/Session.php';
 
@@ -13,7 +15,7 @@ function checkMqtt5Protocol(): void
 {
     $session = new Session([
         'phase'  => 'connecting', 'identifier' => 0, 'keepAlive' => 30,
-        'limits' => [], 'subscribe' => [], 'outgoing' => [], 'incoming' => []
+        'limits' => [], 'subscribe' => [], 'incoming' => [], 'outgoing' => []
     ]);
     $connection = Packet::connect('test', 'user', 'password', 30);
     check(str_contains($connection, "\x00\x04MQTT\x05\xc2"), 'CONNECT must select MQTT 5 with authentication and Clean Start.');
@@ -32,17 +34,19 @@ function checkMqtt5Protocol(): void
     [$header, $publish] = Packet::takeFrame($buffer);
     check($header === 0x35 && $buffer === "\xd0\x00", 'The parser must preserve a coalesced second frame.');
     $ack = $session->receive($header, $publish);
-    check($ack === ['reply' => "\x50\x02" . pack('n', $id)], 'Incoming QoS 2 must wait for PUBREL.');
+    check($ack === ['hold' => $id, 'reply' => "\x50\x02" . pack('n', $id)], 'Incoming QoS 2 must wait for PUBREL.');
     $ack = $session->receive(0x50, new Packet(pack('n', $id)));
     check($ack === ['reply' => "\x62\x02" . pack('n', $id)], 'Outgoing QoS 2 did not advance to PUBREL.');
-    $message = $session->receive(0x62, new Packet(pack('n', $id)));
+    $release = $session->receive(0x62, new Packet(pack('n', $id)));
+    check($release['deliver'] && $release['release'] === $id, 'PUBREL must release the cached publication.');
+    [, $message] = Session::readPublication(...Packet::takeFrame($packet));
     check(
-        base64_decode($message['message']['PayloadBase64'], true) === $payload
-        && $message['message']['Properties']['CorrelationData'] === 'AP8='
-        && $message['message']['Properties']['UserProperties'] === [['name', 'first'], ['name', 'second']],
+        $message['Payload'] === $payload
+        && $message['Properties']['CorrelationData'] === 'AP8='
+        && $message['Properties']['UserProperties'] === [['name', 'first'], ['name', 'second']],
         'The MQTT payload or properties were altered.'
     );
-    check($session->receive(0x62, new Packet(pack('n', $id)))['message'] === null, 'Repeated PUBREL delivered the same publication twice.');
+    check(!$session->receive(0x62, new Packet(pack('n', $id)))['deliver'], 'Repeated PUBREL delivered the same publication twice.');
     check($session->receive(0x70, new Packet(pack('n', $id))) === ['publication' => ['PacketId' => $id, 'ReasonCode' => 0]], 'The QoS 2 completion was not reported.');
 
     $session->state['phase'] = 'connecting';
@@ -52,6 +56,159 @@ function checkMqtt5Protocol(): void
     } catch (RuntimeException $error) {
         check($error->getCode() === 0x87, 'The MQTT 5 login reason code was discarded.');
     }
+}
+
+function checkMqtt5Debug(string $modulePath, string $libraryId): void
+{
+    $module = json_decode(file_get_contents($modulePath . '/module.json'), true, flags: JSON_THROW_ON_ERROR);
+    IPS\ModuleLoader::loadSingleModule($modulePath, $libraryId);
+    require_once __DIR__ . '/Mqtt5DebugTestClient.php';
+    $definition = IPS\ModuleLoader::getModule($module['id']);
+    $definition['Class'] = Mqtt5DebugTestClient::class;
+    $instance = IPS\ObjectManager::registerObject(1);
+    IPS\InstanceManager::createInstance($instance, $definition);
+    $client = IPS\InstanceManager::getInstanceInterface($instance);
+    $secret = 'mqtt-private-fixture-unique';
+    $credential = 'mqtt-fixture-credential-never';
+    IPS_SetProperty($instance, 'Host', 'private-broker.invalid');
+    IPS_SetProperty($instance, 'Username', $credential);
+    IPS_SetProperty($instance, 'Password', $credential);
+    IPS_SetProperty($instance, 'Subscriptions', json_encode([['Topic' => $secret . '/#', 'QoS' => 1]], JSON_THROW_ON_ERROR));
+    IPS_SetProperty($instance, 'Enabled', true);
+    $client->MessageSink(0, 0, IPS_KERNELSTARTED, [$secret]);
+    $getBuffer = new ReflectionMethod(IPSModuleStrict::class, 'GetBuffer');
+    $transport = static function (string $event, string $wire = '', string $token = 'fixture-token') use ($client): array
+    {
+        $reply = $client->ReceiveData(json_encode([
+            'DataID' => DataFlow::RX, 'Event' => $event, 'Token' => $token, 'Buffer' => bin2hex($wire)
+        ], JSON_THROW_ON_ERROR));
+        return $reply === '' ? [] : json_decode($reply, true, flags: JSON_THROW_ON_ERROR);
+    };
+    check(($transport('Probe')['Ready'] ?? false), 'The configured client must respond to its I/O.');
+    check(str_starts_with(hex2bin($transport('Open')['Buffer']), "\x10"), 'An opened socket must return an MQTT CONNECT.');
+    $transport('Frame', "\x20\x03\x00\x87\x00");
+    check(statusIs($instance, IS_INACTIVE), 'A denied login must still deactivate the client.');
+    $transport('Open');
+    $transport('Frame', "\x20\x03\x00\x00\x00");
+    $transport('Frame', "\x90\x04\x00\x01\x00\x01");
+    check(statusIs($instance, IS_ACTIVE), 'An accepted CONNACK must still activate the client.');
+    check(
+        $transport('Tick', '', 'obsolete-token') === ['Close' => true] && statusIs($instance, IS_ACTIVE),
+        'An obsolete transport must not modify the active MQTT session.'
+    );
+
+    $properties = json_encode(['UserProperties' => [['password', $secret]]], JSON_THROW_ON_ERROR);
+    $client->acceptPublication = false;
+    try {
+        $client->Publish($secret . '/out', $secret, 1, false, $properties);
+        check(false, 'A refused I/O write must fail explicitly.');
+    } catch (RuntimeException $error) {
+        check($error->getMessage() === 'The MQTT transport did not accept the packet.', 'The I/O must return an understandable rejection.');
+    }
+    $client->acceptPublication = true;
+    $publication = $client->Publish($secret . '/out', $secret, 1, false, $properties);
+    check($publication === 2, 'The publish method must return the packet identifier without consuming one on rejected writes.');
+    $transport('Frame', Packet::frame(0x40, pack('n', $publication) . "\x87\0"));
+    $transport('Frame', Packet::frame(0x30, Packet::field($secret . '/in', true) . "\0" . $secret));
+    $lastMessage = IPS_GetObjectIDByIdent('LastMessage', $instance);
+    $last = json_decode(GetValue($lastMessage), true, flags: JSON_THROW_ON_ERROR);
+    check($last['Payload'] === $secret && !isset($last['PayloadBase64']), 'Text must be preserved without Base64.');
+    check(end($client->notifications)['DataID'] === DataFlow::NATIVE_RX
+        && hex2bin(end($client->notifications)['Payload']) === $secret, 'Native receivers require a HEX PUBLISH envelope.');
+
+    foreach ([0 => 320, 2 => 900] as $qos => $kib) {
+        $largePayload = str_repeat('A', $kib * 1024);
+        $topic = 'fixture/large';
+        $id = 42;
+        $packetId = $qos === 0 ? '' : pack('n', $id);
+        $wire = Packet::frame(0x31 | ($qos << 1), Packet::field($topic, true) . $packetId . "\0" . $largePayload);
+        $previous = GetValue($lastMessage);
+        $buffer = '';
+        $reply = [];
+        foreach (str_split($wire, 65536) as $fragment) {
+            $buffer .= $fragment;
+            if (($frame = Packet::takeFrameBytes($buffer)) !== null) {
+                $reply = $transport('Frame', $frame);
+            }
+        }
+        check($buffer === '' && statusIs($instance, IS_ACTIVE), 'A large fragmented packet must not reset the session.');
+        if ($qos === 2) {
+            check(($reply['Hold'] ?? null) === $id && GetValue($lastMessage) === $previous
+                && strlen($getBuffer->invoke($client, 'Session')) < 1024, 'QoS 2 must wait for PUBREL outside the Symcon session buffer.');
+            $released = $transport('Frame', Packet::frame(0x62, $packetId));
+            check(($released['Deliver'] ?? false) && $released['Release'] === $id, 'PUBREL must request delivery from the transport.');
+            $transport('Deliver', $wire);
+        }
+        $last = json_decode(GetValue($lastMessage), true, flags: JSON_THROW_ON_ERROR);
+        check($last['QoS'] === $qos && $last['Payload'] === $largePayload, 'The large payload must be delivered byte-for-byte.');
+    }
+    $previous = GetValue($lastMessage);
+    $binary = str_repeat("\0\xff", 450 * 1024);
+    $transport('Frame', Packet::frame(0x30, Packet::field('fixture/large', true) . "\0" . $binary));
+    check(GetValue($lastMessage) === $previous && hex2bin(end($client->notifications)['Payload']) === $binary
+        && statusIs($instance, IS_ACTIVE), 'Oversized status values must still reach children without closing the session.');
+
+    try {
+        $client->RequestAction('Publish', $secret);
+        check(false, 'An invalid publish action must still be rejected.');
+    } catch (RuntimeException $error) {
+        check($error->getMessage() === 'Enter a valid publish topic and QoS.', 'The original publish action error was changed.');
+    }
+
+    $logs = IPS\DebugServer::getDebugMessages($instance);
+    $starts = [];
+    $ends = [];
+    $payloadParts = [];
+    foreach ($logs as $log) {
+        if (preg_match('/\| MQTT-Daten (\S+) (\d+)\/(\d+)$/', $log['Message'], $parts)) {
+            $payloadParts[$parts[1]][(int) $parts[2]] = $log['Data'];
+            continue;
+        }
+        $data = json_decode($log['Data'], true, flags: JSON_THROW_ON_ERROR);
+        check(array_keys($data) === ['Instanz', 'Vorgang', 'Aufruf', 'Meldung', 'Bezug'], 'Debug must use the shared envelope.');
+        $call = $data['Vorgang'] . '/' . $data['Aufruf'];
+        if (str_contains($log['Message'], ' | START | ')) {
+            $starts[$call] = $log['Message'];
+        }
+        if (str_contains($log['Message'], ' | ENDE | ')) {
+            $ends[$call] = $log['Message'];
+        }
+    }
+    check($starts !== [] && array_diff_key($starts, $ends) === [] && array_diff_key($ends, $starts) === [], 'Debug starts and ends must be paired.');
+    $messageSink = array_search(true, array_map(static fn (string $message): bool => str_contains($message, ' | MessageSink:'), $starts), true);
+    check(is_string($messageSink), 'The kernel start must be traced.');
+    $operation = strstr($messageSink, '/', true);
+    $nested = array_filter($starts, static fn (string $message, string $call): bool => str_starts_with($call, $operation . '/')
+        && $call !== $messageSink && str_contains($message, ' | ApplyChanges:'), ARRAY_FILTER_USE_BOTH);
+    check(count($nested) === 1, 'Nested calls must share their operation, with distinct call numbers.');
+    $text = implode("\n", array_column($logs, 'Data'));
+    foreach ([$credential, base64_encode($credential), bin2hex($credential), 'private-broker.invalid'] as $privateData) {
+        check(!str_contains($text, $privateData), 'Debug must exclude transport credentials and endpoint details.');
+    }
+    $messages = array_map(static function (array $parts): array
+    {
+        ksort($parts);
+        return json_decode(implode('', $parts), true, flags: JSON_THROW_ON_ERROR);
+    }, $payloadParts);
+    check(
+        count(array_filter($messages, static fn (array $row): bool => $row['Topic'] === $secret . '/out'
+        && ($row['Payload'] ?? '') === $secret && $row['Properties']['UserProperties'] === [['password', $secret]])) === 1,
+        'Application debug must contain the complete MQTT topic, data and user properties.'
+    );
+    check(
+        count(array_filter($messages, static fn (array $row): bool => ($row['PayloadHex'] ?? '') === bin2hex($binary))) === 1,
+        'All parts of an oversized binary MQTT message must be recorded losslessly.'
+    );
+    check(str_contains($text, 'Der MQTT-Broker hat die Anmeldung abgelehnt.')
+        && str_contains($text, 'Der Broker hat die Abonnements bestätigt.')
+        && str_contains($text, 'Der Broker hat die Veröffentlichung abgelehnt.')
+        && str_contains($text, '"Ziel":"LastMessage"')
+        && str_contains($text, 'Durch Ausnahme abgebrochen.'), 'Debug must expose accepted and rejected broker results and the received status.');
+
+    $client->failDebug = true;
+    $queued = count($client->outbound);
+    check($client->Publish($secret . '/out', $secret, 0, false, '{}') === 0, 'A broken debug channel must not change publication behavior.');
+    check(count($client->outbound) === $queued + 1, 'A broken debug channel must not prevent queuing.');
 }
 
 function checkBridgeConfiguration(): void

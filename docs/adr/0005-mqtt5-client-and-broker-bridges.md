@@ -4,9 +4,14 @@
 
 Z2M-Automations arbeitet mit mehreren vorhandenen MQTT-Brokern. Die Mosquitto-Bibliothek soll zwei verwaltete Broker direkt koppeln und den vollständigen Kommunikationsweg zwischen Symcon und seinem Broker im MQTT‑5-Protokoll halten. Zielplattform ist Symcon 9.0.
 
+Der native Client Socket übernimmt beim automatischen Neuverbinden unter Symcon 9.0 vorgemerkte Änderungen an seiner Konfiguration. In der Test-VM war das auch ohne Beteiligung des MQTT‑5-Klienten reproduzierbar.
+
 ## Entscheidung
 
-- Das eigenständige Modul `Mqtt5Client` verarbeitet MQTT‑5-Pakete in PHP. Es verwendet den Client Socket aus Symcon 9.0 für TCP und TLS. Verbindungen starten als neue MQTT-Sitzungen. Die Instanz speichert die Abonnements und richtet sie nach dem Wiederverbinden ein.
+- **MQTT 5 Socket** hält pro verbundenem Klienten einen TCP/TLS-Stream in einem Symcon-Skriptthread und setzt fragmentierte Frames dort zusammen. **MQTT 5 Client** ist der Splitter und verarbeitet MQTT‑5-Sitzung, Zugangsdaten, Abonnements, QoS und Eigenschaften. Beide Instanzen kommunizieren über den Symcon-Datenfluss. Neue Verbindungen beginnen mit einer neuen MQTT-Sitzung und den gespeicherten Abonnements.
+- Für eingehendes QoS 2 hält das I/O den unveränderten Frame bis zu dessen Freigabe durch den Splitter. Der Splitter speichert nur die Paketkennung und den restlichen Protokollzustand in seinem Instanzpuffer. Je Verbindung sind höchstens acht unbestätigte eingehende Nachrichten erlaubt.
+- Der Socket verbindet sich nach einem Ausfall mit der angewendeten Konfiguration erneut. Außerhalb einer verbundenen MQTT-Sitzung zeigt der Klient den Status **Inaktiv** und die Ursache in **Verbindung** an. Bei bestehenden Klienten schlägt die Konsole die früheren Verbindungseinstellungen bei der Anlage eines neuen Sockets vor.
+- Der Klient liefert Text und JSON als UTF‑8 in `Payload`. Für Binärdaten steht `PayloadHex` bereit. Zur Interoperabilität mit nativen MQTT-Kindmodulen bietet der Splitter zusätzlich die Symcon-PUBLISH-Datenpakete mit Hex-Nutzdaten an.
 - Die Broker-Instanz rendert die Regeln in die bestehende Mosquitto-Konfigurationsdatei. Pro Zielverbindung gibt es einen nativen Bridge-Block mit `bridge_protocol_version mqttv50`. Start, Rollback, Autostart und Wartung verwenden den bestehenden Broker-Lebenszyklus.
 - Für eine lokale Broker-Kopplung verwendet die Bridge die Loopback-Adresse und den Port der zweiten Instanz. Je nach Topic wird in eine oder beide Richtungen weitergeleitet.
 - Bridge-Zielpasswörter stehen in den Symcon-Attributen und in der geschützten Mosquitto-Konfiguration. Das Vollbackup umfasst beide Ablagen. In Diagnose- und Statusdaten erscheinen nur die Brokerzustände und MQTT-Reason-Codes.
