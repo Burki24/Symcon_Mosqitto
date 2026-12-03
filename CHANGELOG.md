@@ -2,21 +2,9 @@
 
 ## Neu
 
-- **MQTT 5 Client** unterstützt pro Abonnement Abo-Kennungen, Retain As Published und die Auswahl, wann der Broker gespeicherte Nachrichten zustellt. Die Optionen stehen in der Konsole und über `MOSQ5_SubscribeWithOptions` zur Verfügung.
-- **MQTT 5 Client** ergänzt den Last Will um Datenformat, Nachrichtenablauf, Inhaltstyp, Antwort-Topic, Korrelationsdaten und Benutzereigenschaften.
-- **MQTT 5 Client** unterstützt Topic Aliases in Empfangs- und Senderichtung. Symcon erhält weiterhin den vollständigen Topic-Namen. Jede neue Verbindung handelt ihre Grenzen und Zuordnungen neu aus.
-- **MQTT 5 Client** unterstützt die erweiterte Anmeldung mit SCRAM-SHA-256. Die erneute Authentifizierung auf der laufenden Verbindung lässt sich in der Konsole oder per Skript anstoßen.
-- **MQTT 5 Client** und **MQTT 5 Socket** unterstützen vorübergehende und dauerhafte Broker-Umleitungen über MQTT‑5 Server Reference. Die Option wird im Socket eingeschaltet.
-- **MQTT 5 Socket** kann Broker über WebSocket (WS) oder verschlüsseltes WebSocket (WSS) erreichen. Der WebSocket-Pfad wird in der Socket-Instanz eingestellt.
+- **Mosquitto Broker** verwaltet lokale Broker und betreibt die Bridge-Diagnose mit einem eigenen Prozesshelfer. Für MQTT 5 Client und MQTT 5 Socket gibt es das separate Paket **MQTT5Klient**.
 
-## Fixes
-
-- **MQTT 5 Client** und **MQTT 5 Socket** senden PINGREQ bei einer Broker-Vorgabe von einer Sekunde mit Zeitreserve vor Ablauf des Keepalive-Intervalls. Der Sendetakt bleibt auch bei verspäteten Broker-Antworten erhalten.
-- **MQTT 5 Client** hält das vom Broker ausgehandelte Paketlimit auch bei Bestätigungen, Keepalive und Sitzungsfortsetzung ein. Wenn ein erforderliches Steuerpaket zu groß ist, meldet der Klient den Grund und schließt die Verbindung.
-- **MQTT 5 Client** übernimmt die vom Broker angekündigte Sitzungsdauer auch bei einer lokal eingestellten Dauer von `0`. Bei der Wiederverbindung setzt er ausstehende QoS‑2-Freigaben in der Reihenfolge fort, in der der Broker die zugehörigen Nachrichten bestätigt hat.
-- **MQTT 5 Client** überspringt Platzhalter und gemeinsame Abonnements, wenn der Broker sie nicht unterstützt. Die betroffenen Filter bleiben im Abonnement-Ergebnis nachvollziehbar.
-- **MQTT 5 Client** weist ungültige Broker-Pakete und Bestätigungen zurück. Der Socket sendet den MQTT-Fehlergrund, wenn das Broker-Limit und die Verbindung es zulassen, und verbindet sich anschließend erneut.
-- **MQTT 5 Client** begrenzt eingehende QoS‑1- und QoS‑2-Veröffentlichungen gemeinsam. Beim Wiederverbinden startet das Empfangsfenster leer. Offene QoS‑2-Vorgänge der fortgesetzten Sitzung können weiterhin abgeschlossen werden.
+Die Änderungen der kombinierten Testing-Versionen bis 0.58 stehen im [bisherigen Changelog](https://github.com/Burki24/Symcon_Mosqitto/blob/48d9819cd83f6d84101258094ac720b67548fd2e/CHANGELOG.md).
 
 # 02.12.2026 - Version 0.39 (Beta)
 

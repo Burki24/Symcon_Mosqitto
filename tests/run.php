@@ -10,7 +10,7 @@ use Burki24\MosquittoBroker\WindowsAdoptionConfiguration;
 use Burki24\MosquittoBroker\WindowsBroker;
 
 require_once __DIR__ . '/stubs/autoload.php';
-require_once __DIR__ . '/mqtt5.php';
+require_once __DIR__ . '/broker.php';
 
 function check(bool $result, string $description): void
 {
@@ -178,8 +178,10 @@ function mqttString(string $value): string
 
 function sendPacket($socket, int $type, string $body): void
 {
-    check(strlen($body) < 128, 'The test packet is too large.');
-    $packet = chr($type) . chr(strlen($body)) . $body;
+    $length = strlen($body);
+    check($length < 16384, 'The test packet is too large.');
+    $encoded = $length < 128 ? chr($length) : chr(($length & 127) | 128) . chr($length >> 7);
+    $packet = chr($type) . $encoded . $body;
     check(fwrite($socket, $packet) === strlen($packet), 'The MQTT packet could not be sent.');
 }
 
@@ -241,24 +243,11 @@ require_once $modulePath . '/AdoptionProfile.php';
 require_once $modulePath . '/WindowsAdoptionConfiguration.php';
 require_once $modulePath . '/RaspberryPiAdoptionConfiguration.php';
 require_once $modulePath . '/SymOsAdoptionSource.php';
-checkMqtt5Protocol();
-checkMqtt5InboundValidation();
-checkMqtt5Scram();
-checkMqtt5TopicAliases();
-checkMqtt5PacketLimits();
 checkBridgeConfiguration();
 checkWindowsAdoptionConfiguration();
 checkRaspberryPiAdoptionConfiguration();
 checkSymOsAdoptionConfiguration();
 $library = json_decode(file_get_contents($root . '/library.json'), true, 512, JSON_THROW_ON_ERROR);
-IPS\Kernel::reset();
-checkMqtt5Debug($root . '/Mqtt5Client', $library['id']);
-checkMqtt5PersistentSession($root . '/Mqtt5Client', $library['id']);
-if ((PHP_OS_FAMILY === 'Windows' && strtolower(php_uname('m')) === 'amd64')
-    || (PHP_OS_FAMILY === 'Linux' && in_array(strtolower(php_uname('m')), ['x86_64', 'aarch64', 'arm64', 'armv7l', 'armv8l'], true))) {
-    checkMqtt5Transport();
-    checkMqtt5ReceiveWindowTransport();
-}
 IPS\Kernel::reset();
 IPS\ModuleLoader::loadSingleModule($modulePath, $library['id']);
 

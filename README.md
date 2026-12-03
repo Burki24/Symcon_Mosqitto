@@ -7,7 +7,7 @@
 [![Tests](https://github.com/Burki24/Symcon_Mosqitto/actions/workflows/tests.yml/badge.svg?branch=dev)](https://github.com/Burki24/Symcon_Mosqitto/actions/workflows/tests.yml?query=branch%3Adev)
 [![PayPal.Me](https://img.shields.io/badge/PayPal-Me-lightblue.svg)](#spenden)
 
-Diese Symcon-Bibliothek stellt einen lokalen Eclipse-Mosquitto-Broker für MQTT 5 und MQTT 3.1.1 bereit. MQTT‑5-Bridges verbinden Broker-Instanzen. Mit dem eigenen MQTT‑5-Klienten kann Symcon Nachrichten senden und empfangen. Installation und Bedienung erfolgen in der Verwaltungskonsole.
+Diese Symcon-Bibliothek stellt einen lokalen Eclipse-Mosquitto-Broker für MQTT 5 und MQTT 3.1.1 bereit. MQTT‑5-Bridges verbinden Broker-Instanzen. Installation und Bedienung erfolgen in der Verwaltungskonsole.
 
 ## Voraussetzungen
 
@@ -19,14 +19,13 @@ Diese Symcon-Bibliothek stellt einen lokalen Eclipse-Mosquitto-Broker für MQTT 
 Binde die Bibliothek über **Module Control** ein und lege die benötigten Instanzen an.
 
 - [Mosquitto Broker](MosquittoBroker/README.md) installiert und verwaltet einen Broker oder übernimmt eine unterstützte Installation auf demselben System. Die Übernahme unter Windows, auf dem Raspberry Pi und unter SymOS umfasst unterstützte TLS-Anschlüsse, weitere MQTT-Listener und native Bridges. In der Konsole lassen sich MQTT-Konten und Topic-Rechte verwalten sowie vorhandene ACL-Dateien importieren.
-- [MQTT 5 Client](Mqtt5Client/README.md) verwaltet die MQTT‑5-Sitzung und den Nachrichtenaustausch mit einem lokalen oder entfernten Broker. Abonnements lassen sich auch aus Skripten ändern. Eine optionale Offline-Nachricht meldet einen Verbindungsabbruch.
-- [MQTT 5 Socket](Mqtt5Socket/README.md) stellt als I/O-Instanz die Verbindung für den MQTT‑5-Klienten über TCP, TLS, WS oder WSS her.
+Für Symcon als MQTT‑5-Klienten gibt es die eigenständige Library **MQTT5Klient** mit den Instanzen MQTT 5 Client und MQTT 5 Socket.
 
 Die [Änderungshistorie](CHANGELOG.md) listet neue Funktionen.
 
 ## Lizenz
 
-Der Quellcode des Symcon-Moduls steht unter der [PolyForm Noncommercial License 1.0.0](LICENSE). Die eigenen Lizenztexte von Eclipse Mosquitto liegen nach der Installation im Laufzeitordner des Brokers.
+Der Quellcode des Symcon-Moduls steht unter der [PolyForm Noncommercial License 1.0.0](LICENSE). Die Lizenztexte von Eclipse Mosquitto liegen nach der Installation im Laufzeitordner des Brokers. Die Go-Lizenztexte für den Bridge-Monitor liegen bei seinen [Programmdateien](MosquittoBroker/monitor-bin).
 
 ## Spenden
 

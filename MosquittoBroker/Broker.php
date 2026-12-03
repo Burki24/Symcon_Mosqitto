@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Burki24\MosquittoBroker;
 
-use Burki24\MosquittoBroker\Mqtt5\Transport;
 use FilesystemIterator;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -15,8 +14,7 @@ require_once __DIR__ . '/BridgeConfiguration.php';
 require_once __DIR__ . '/TlsConfiguration.php';
 require_once __DIR__ . '/AdoptionProfile.php';
 require_once __DIR__ . '/TopicAcl.php';
-require_once __DIR__ . '/../Mqtt5Client/Packet.php';
-require_once __DIR__ . '/../Mqtt5Socket/Transport.php';
+require_once __DIR__ . '/BridgeMonitor.php';
 
 abstract class Broker
 {
@@ -410,8 +408,7 @@ abstract class Broker
             if (is_int($worker['Port'] ?? null) && $worker['Port'] > 0 && $worker['Port'] <= 65535
                 && is_string($worker['Token'] ?? null) && preg_match('/\A[0-9a-f]{64}\z/', $worker['Token']) === 1) {
                 try {
-                    [$status, $wire] = Transport::request($worker, '/status');
-                    $states = $status === 200 ? json_decode($wire, true) ?? [] : [];
+                    $states = BridgeMonitor::states($worker);
                 } catch (RuntimeException) {
                     // Report that diagnostics are unavailable while the broker stays independent of the form.
                 }
@@ -610,14 +607,17 @@ abstract class Broker
             return null;
         }
         try {
-            $launcher = Transport::workerCommand(dirname($this->directory, 2));
+            $launcher = BridgeMonitor::command(dirname($this->directory, 2));
         } catch (RuntimeException) {
             // A missing diagnostics prerequisite must not prevent the broker from running.
             return null;
         }
+        if ($launcher === null) {
+            return null;
+        }
         $token = bin2hex(random_bytes(32));
         $input = json_encode(['Token' => $token, 'Command' => $command, 'Bridges' => $bridges], JSON_THROW_ON_ERROR);
-        $started = $this->run([...$launcher, 'broker'], 5, true, $input, self::BRIDGE_MONITOR_FAILED);
+        $started = $this->run($launcher, 5, true, $input, self::BRIDGE_MONITOR_FAILED);
         if (preg_match('/\A([1-9][0-9]*) ([1-9][0-9]{0,4})\z/', trim($started), $match) !== 1 || (int) $match[2] > 65535) {
             throw new RuntimeException(self::BRIDGE_MONITOR_FAILED);
         }
@@ -629,7 +629,7 @@ abstract class Broker
             $this->writeFile($path, json_encode($worker, JSON_THROW_ON_ERROR));
         } catch (RuntimeException $error) {
             try {
-                Transport::request($worker, '/stop');
+                BridgeMonitor::stop($worker);
             } catch (RuntimeException) {
                 // Start rollback also stops a broker whose PID was recorded.
             }

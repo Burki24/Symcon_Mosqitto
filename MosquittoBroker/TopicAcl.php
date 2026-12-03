@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Burki24\MosquittoBroker;
 
-use Burki24\MosquittoBroker\Mqtt5\Packet;
 use RuntimeException;
 
 final class TopicAcl
@@ -86,10 +85,25 @@ final class TopicAcl
     {
         if (!is_string($user) || !self::validUser($user)
             || !is_string($topic) || trim($topic) !== $topic || preg_match('/[\x00-\x1f\x7f]/', $topic) !== 0
-            || !Packet::isTopic($topic, true) || !in_array($access, self::ACCESS, true)
+            || !self::validFilter($topic) || !in_array($access, self::ACCESS, true)
             || !in_array($kind, ['topic', 'pattern'], true) || ($kind === 'pattern' && $user !== '')) {
             throw new RuntimeException(self::INVALID_RULE);
         }
+    }
+
+    private static function validFilter(string $topic): bool
+    {
+        if ($topic === '' || strlen($topic) > 65535 || !mb_check_encoding($topic, 'UTF-8')) {
+            return false;
+        }
+        if (str_starts_with($topic, '$share/')) {
+            if (preg_match('~\A\$share/[^/+#]+/(.+)\z~', $topic, $parts) !== 1) {
+                return false;
+            }
+            $topic = $parts[1];
+        }
+        // Wildcards occupy a complete level, and the multi-level wildcard is final.
+        return preg_match('~(?:[^/][+#]|[+#][^/]|#/)~', $topic) === 0;
     }
 
     private static function validUser(string $user): bool
