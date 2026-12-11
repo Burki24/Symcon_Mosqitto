@@ -1,6 +1,8 @@
 {
     "translations": {
         "de": {
+            "Donations": "Spenden / Schenkung",
+            "You can support the author with a voluntary contribution via PayPal.": "Wenn du den Autor unterstützen möchtest, kannst du freiwillig per PayPal spenden.",
             "Use imported TLS, listeners and bridges": "Übernommenes TLS, zusätzliche Listener und Bridges verwenden",
             "Listeners %s. Imported bridges %s.": "Listener %s. Übernommene Bridges %s.",
             "Existing persistent MQTT data is copied. The source has no password file.": "Vorhandene persistente MQTT-Daten werden übernommen. Die Quelle hat keine Passwortdatei.",

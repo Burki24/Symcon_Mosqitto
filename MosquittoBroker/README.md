@@ -156,3 +156,7 @@ Mosquitto benötigt das Passwort eines Bridge-Ziels für die Anmeldung im Origin
 ## Lizenz
 
 Der Modulquellcode steht unter der [PolyForm Noncommercial License 1.0.0](../LICENSE).
+
+## Spenden
+
+In der Instanzkonfiguration öffnet das PayPal-Logo unter **Spenden / Schenkung** die PayPal.Me-Seite des Autors.

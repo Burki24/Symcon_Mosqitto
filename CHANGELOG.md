@@ -2,6 +2,7 @@
 
 ## Neu
 
+- Unter **Spenden / Schenkung** öffnet das PayPal-Logo in jeder Instanzkonfiguration die PayPal.Me-Seite des Autors.
 - **Mosquitto Broker** verwaltet lokale Broker und betreibt die Bridge-Diagnose mit einem eigenen Prozesshelfer. Für MQTT 5 Client und MQTT 5 Socket gibt es das separate Paket **MQTT5Klient**.
 
 Die Änderungen der kombinierten Testing-Versionen bis 0.58 stehen im [bisherigen Changelog](https://github.com/Burki24/Symcon_Mosqitto/blob/48d9819cd83f6d84101258094ac720b67548fd2e/CHANGELOG.md).
