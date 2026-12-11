@@ -8,8 +8,15 @@ use RuntimeException;
 
 final class BridgeConfiguration
 {
-    public static function render(string $settings, #[\SensitiveParameter] string $credentials, int $listener, string $source): string
-    {
+    public static function render(
+        string $settings,
+        #[\SensitiveParameter]
+        string $credentials,
+        int $listener,
+        string $source,
+        array $tls = [],
+        string $directory = ''
+    ): string {
         $routes = json_decode($settings, true);
         $logins = json_decode($credentials, true);
         if (!is_array($routes) || !array_is_list($routes) || !is_array($logins)) {
@@ -56,6 +63,12 @@ final class BridgeConfiguration
             $config .= "\nconnection $name\naddress {$bridge['target']}\nbridge_protocol_version mqttv50\n"
                 . "remote_clientid $id\nstart_type automatic\nrestart_timeout 5\n"
                 . "try_private true\nnotifications false\n";
+            if (array_key_exists($name, $tls)) {
+                if (!is_array($tls[$name])) {
+                    throw new RuntimeException('Check the MQTT bridge configuration.');
+                }
+                $config .= TlsConfiguration::bridge($tls[$name], $directory, $bridge['target']);
+            }
             if (($logins[$name]['target'] ?? null) === $bridge['target']) {
                 $login = self::login($logins[$name]);
                 $config .= "remote_username {$login['username']}\nremote_password {$login['password']}\n";
@@ -71,6 +84,22 @@ final class BridgeConfiguration
             throw new RuntimeException('Use a bridge name starting with a letter and containing up to 32 letters, digits, underscores or hyphens.');
         }
         return $value;
+    }
+
+    public static function applied(string $configuration): array
+    {
+        preg_match_all(
+            '~^connection ([A-Za-z][A-Za-z0-9_-]{0,31})\r?\naddress ([a-z0-9.-]+:[0-9]+)\r?\nbridge_protocol_version mqttv(?:50|311|31)\r?\nremote_clientid ([A-Za-z0-9._-]{1,128})(?:\r?\nlocal_clientid ([A-Za-z0-9._-]{1,128}))?\r?$~m',
+            $configuration,
+            $matches,
+            PREG_SET_ORDER
+        );
+        $bridges = [];
+        foreach ($matches as $match) {
+            [, $name, $target, $id] = $match;
+            $bridges[$match[4] ?? 'local.' . $id] = ['name' => $name, 'target' => $target];
+        }
+        return $bridges;
     }
 
     public static function target(mixed $host, mixed $port): string

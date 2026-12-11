@@ -80,14 +80,8 @@ if ($broker) {
 PS, false, 'The broker could not be stopped.');
         }
         // Mosquitto writes the database with a private ACL when it stops.
+        $this->clearBridgeMonitor();
         $this->restoreDataPermissions();
-    }
-
-    public function restoreDataPermissions(): void
-    {
-        if (is_dir($this->directory)) {
-            $this->prepareDirectory();
-        }
     }
 
     public function inspectAdoption(): array
@@ -135,11 +129,24 @@ PS, true, 'No supported Windows Mosquitto service was found.', false);
             throw new RuntimeException('The Windows broker configuration could not be read.');
         }
         $settings = WindowsAdoptionConfiguration::read($configuration, $directory);
-        $listener = ($settings['allowLan'] ? '0.0.0.0:' : '127.0.0.1:') . $settings['port'];
-        if ($source['running'] && $source['listeners'] !== [$listener]) {
+        $listeners = $source['listeners'];
+        sort($listeners);
+        if ($source['running'] && $listeners !== AdoptionProfile::listenerAddresses($settings)) {
             throw new RuntimeException('The Windows service listener does not match its configuration.');
         }
         $this->validateAdoptionPaths($settings['credentials'] === null ? [] : [$settings['credentials']], $settings['database']);
+        if (isset($settings['aclPath'])) {
+            $this->validateAdoptionPaths([$settings['aclPath']], null);
+            $settings['acl'] = TopicAcl::read($settings['aclPath']);
+        }
+        if (isset($settings['profile'])) {
+            $settings['profile'] = AdoptionProfile::snapshot($settings['profile'], function (string $path) use ($directory): string
+            {
+                $absolute = WindowsAdoptionConfiguration::absolutePath(preg_match('/\A[A-Za-z]:/', $path) === 1 ? $path : "$directory/$path");
+                $this->validateAdoptionPaths([$absolute], null);
+                return $absolute;
+            });
+        }
         $help = $this->run(["$directory/mosquitto.exe", '-h'], 10, true, '', 'The Windows broker version could not be determined.', $directory);
         if (preg_match('/^mosquitto version (2\.1\.\d+)(?:\s|$)/m', $help, $version) !== 1) {
             throw new RuntimeException('Adoption requires the official Mosquitto 2.1 Windows x64 runtime.');
@@ -177,7 +184,8 @@ PS, true, 'No supported Windows Mosquitto service was found.', false);
                 throw new RuntimeException('The Windows service has changed. Check it again before adopting it.');
             }
             // Publish the rollback instructions before changing the original service.
-            $this->writeFile($pending, json_encode($source, JSON_THROW_ON_ERROR));
+            $this->writeFile($pending, json_encode(array_intersect_key($source, array_flip(['image', 'mode', 'delayed', 'running'])), JSON_THROW_ON_ERROR));
+            $this->saveAdoptionProfile($source);
             $this->changeAdoptionService($source, false);
             $this->validateAdoptionPaths($source['credentials'] === null ? [] : [$source['credentials']], $source['database']);
             if ($source['running'] || is_file($source['database'])) {
@@ -229,6 +237,7 @@ PS, true, 'No supported Windows Mosquitto service was found.', false);
             }
             $this->removeWorkDirectory($this->directory . '/runtime');
             $this->removeWorkDirectory($this->directory . '/adoption-files');
+            $this->removeAdoptionProfile();
             if ($this->hasRuntime() || !@unlink($pending)) {
                 throw new RuntimeException('The imported files could not be removed.');
             }
@@ -274,13 +283,17 @@ PS;
     {
         $this->powershell(self::MANAGE_ACCESS . "\n" . <<<'PS'
 Set-BrokerAccess (Get-Item -LiteralPath $brokerDirectory -Force)
-foreach ($name in 'credentials', 'mosquitto.db', 'mosquitto.conf', 'adoption-pending.json', 'adopted.json') {
+foreach ($name in 'credentials', 'mosquitto.db', 'mosquitto.conf', 'adoption-pending.json', 'adopted.json', 'adoption-profile.json', 'bridge-monitor.json') {
     $path = Join-Path $brokerDirectory $name
     if (Test-Path -LiteralPath $path) {
         $item = Get-Item -LiteralPath $path -Force
         if ($item.PSIsContainer) { throw 'Unexpected broker file type' }
         Set-BrokerAccess $item
     }
+}
+Get-ChildItem -LiteralPath $brokerDirectory -Force | Where-Object Name -cmatch '^(tls-[0-9a-f]{64}\.pem|acl-[0-9a-f]{64}\.conf)$' | ForEach-Object {
+    if ($_.PSIsContainer) { throw 'Unexpected broker file type' }
+    Set-BrokerAccess $_
 }
 PS, false, 'Windows could not set broker file permissions.');
     }
@@ -330,14 +343,17 @@ PS, false, 'Windows could not set broker file permissions.');
 
     protected function launch(int $port): void
     {
-        $processId = $this->powershell(<<<'PS'
+        $processId = $this->launchBridgeMonitor([$this->directory . '/runtime/mosquitto.exe', '-c', 'mosquitto.conf']);
+        if ($processId === null) {
+            $processId = $this->powershell(<<<'PS'
 if ($broker) { throw 'Broker is already running' }
 $process = Start-Process -FilePath $executable -ArgumentList '-c mosquitto.conf' -WorkingDirectory $brokerDirectory -WindowStyle Hidden -PassThru
 if ($process.WaitForExit(350)) { throw 'Broker exited at startup' }
 $process.Id
 PS, true, 'Mosquitto could not start with the saved configuration.');
-        if (!ctype_digit($processId)) {
-            throw new RuntimeException('Mosquitto did not return a process ID.');
+            if (!ctype_digit($processId)) {
+                throw new RuntimeException('Mosquitto did not return a process ID.');
+            }
         }
 
         for ($attempt = 0; $attempt < 20; $attempt++) {
@@ -437,7 +453,10 @@ PS;
         $directory = str_replace("'", "''", str_replace('/', '\\', $this->directory));
         $bootstrap = <<<'PS'
 $executable = [IO.Path]::GetFullPath((Join-Path $brokerDirectory 'runtime/mosquitto.exe'))
-$broker = @(Get-Process -Name mosquitto -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $executable })
+$broker = @(Get-Process -Name mosquitto -ErrorAction SilentlyContinue | Where-Object {
+    $processPath = $_.Path
+    $processPath -and ([IO.Path]::GetFullPath($processPath) -ieq $executable)
+})
 if ($broker.Count -gt 1) { throw 'Multiple processes use the same broker executable' }
 $broker = $broker | Select-Object -First 1
 PS;

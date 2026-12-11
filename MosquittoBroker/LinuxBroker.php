@@ -56,9 +56,13 @@ final class LinuxBroker extends Broker
         string $bridges = '[]',
         #[\SensitiveParameter]
         string $bridgeCredentials = '{}',
-        private readonly string $platform = ''
+        private readonly string $platform = '',
+        array $tls = [],
+        ?string $topicRules = null,
+        bool $useAdoptedProfile = true,
+        bool $useAdoptedTopicAcl = true
     ) {
-        parent::__construct($directory, $bridges, $bridgeCredentials);
+        parent::__construct($directory, $bridges, $bridgeCredentials, $tls, $topicRules, $useAdoptedProfile, $useAdoptedTopicAcl);
     }
 
     public static function isSupported(string $platform, string $architecture): bool
@@ -109,6 +113,22 @@ final class LinuxBroker extends Broker
             $this->verifyDistributionTool('/' . $file);
         }
         $settings = RaspberryPiAdoptionConfiguration::read();
+        if (isset($settings['aclPath'])) {
+            $path = $settings['aclPath'];
+            if (!str_starts_with($path, '/etc/mosquitto/') || realpath($path) !== $path) {
+                throw new RuntimeException('The source ACL file must be inside /etc/mosquitto.');
+            }
+            $settings['acl'] = TopicAcl::read($path);
+        }
+        if (isset($settings['profile'])) {
+            $settings['profile'] = AdoptionProfile::snapshot($settings['profile'], static function (string $path): string
+            {
+                if (!str_starts_with($path, '/etc/mosquitto/') || realpath($path) !== $path) {
+                    throw new RuntimeException('Enter the absolute paths of readable PEM files on the Symcon host.');
+                }
+                return $path;
+            });
+        }
         $this->validateSourceData($settings);
         if ($service['ActiveState'] === 'active') {
             $this->checkDistributionListener($service['MainPID'] ?? '', $settings);
@@ -171,6 +191,7 @@ final class LinuxBroker extends Broker
             }
             // Recovery only needs the original unit identity and state.
             $this->writeFile($pending, json_encode(array_intersect_key($source, array_flip(['mode', 'running', 'fragment'])), JSON_THROW_ON_ERROR));
+            $this->saveAdoptionProfile($source);
             clearstatcache(true, $source['database']);
             $previousDatabase = @fileinode($source['database']);
             $this->systemctl(['mask', '--now', self::SYSTEMD_UNIT]);
@@ -254,6 +275,7 @@ final class LinuxBroker extends Broker
     {
         $pid = $this->processId();
         if ($pid === null) {
+            $this->clearBridgeMonitor();
             return;
         }
         try {
@@ -267,6 +289,7 @@ final class LinuxBroker extends Broker
         do {
             if ($this->processId() !== $pid) {
                 @unlink($this->directory . '/broker.pid');
+                $this->clearBridgeMonitor();
                 return;
             }
             usleep(50000);
@@ -320,6 +343,18 @@ final class LinuxBroker extends Broker
         }
         if (file_exists($this->directory . '/mosquitto.conf')) {
             $this->protectConfiguration($this->directory . '/mosquitto.conf');
+        }
+        if (file_exists($this->directory . '/bridge-monitor.json')) {
+            $this->protectConfiguration($this->directory . '/bridge-monitor.json');
+        }
+        if (file_exists($this->directory . '/adoption-profile.json')) {
+            $this->protectConfiguration($this->directory . '/adoption-profile.json');
+        }
+        foreach ([...$this->tlsFiles(), ...$this->aclFiles()] as $path) {
+            if (!is_file($path)) {
+                throw new RuntimeException('The broker configuration could not be protected.');
+            }
+            $this->protectCredentials($path);
         }
     }
 
@@ -419,11 +454,12 @@ final class LinuxBroker extends Broker
     {
         // A ZIP backup can restore files under the account that extracted it.
         $this->prepareDirectory();
-        // Debian's dash only supports single-digit descriptors. BusyBox sh supports the full range.
-        $shell = is_executable('/bin/bash') ? ['/bin/bash', '-p'] : ['/bin/sh'];
-        // The shell records the child PID before returning. All command arguments are passed separately.
-        $this->run([
-            ...$shell, '-c', <<<'SH'
+        if ($this->launchBridgeMonitor($this->runningCommand(), true) === null) {
+            // Debian's dash only supports single-digit descriptors. BusyBox sh supports the full range.
+            $shell = is_executable('/bin/bash') ? ['/bin/bash', '-p'] : ['/bin/sh'];
+            // The shell records the child PID before returning. All command arguments are passed separately.
+            $this->run([
+                ...$shell, '-c', <<<'SH'
 umask 077
 (
     # Close inherited Symcon handles in the child, including server sockets.
@@ -443,8 +479,9 @@ if ! printf '%s\n' "$pid" > broker.pid; then
     exit 1
 fi
 SH,
-            'mosquitto-launcher', ...$this->runningCommand()
-        ], 5, false, '', 'Mosquitto could not start with the saved configuration.');
+                'mosquitto-launcher', ...$this->runningCommand()
+            ], 5, false, '', 'Mosquitto could not start with the saved configuration.');
+        }
 
         $deadline = microtime(true) + 6;
         do {
@@ -496,6 +533,7 @@ SH,
             }
             $this->writeFile($stage . '/version', $source['version']);
             $this->writeFile($pending, json_encode(['source' => $sourceName, 'version' => $source['version']], JSON_THROW_ON_ERROR));
+            $this->saveAdoptionProfile($source);
             $this->copyAdoptedFile($source['database'], $this->persistenceFile(), 0600, $source['databaseHash']);
             if ($source['credentials'] !== null) {
                 $this->copyAdoptedFile($source['credentials'], $this->directory . '/credentials', 0600, $source['credentialsHash']);
@@ -532,6 +570,7 @@ SH,
         }
         $this->removeWorkDirectory($this->directory . '/' . $this->runtimeName());
         $this->removeWorkDirectory($this->directory . '/adoption-files');
+        $this->removeAdoptionProfile();
         if ($this->hasRuntime() || !@unlink($pending)) {
             throw new RuntimeException('The imported files could not be removed.');
         }
@@ -589,9 +628,8 @@ SH,
                 $listeners[] = preg_split('/\s+/', trim($line))[3] ?? '';
             }
         }
-        $port = $settings['port'];
-        $expected = $settings['allowLan'] ? "0.0.0.0:$port" : "127.0.0.1:$port";
-        if ($listeners !== [$expected]) {
+        sort($listeners);
+        if ($listeners !== AdoptionProfile::listenerAddresses($settings)) {
             throw new RuntimeException('The Raspberry Pi service listener does not match its configuration.');
         }
     }
