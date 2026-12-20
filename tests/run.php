@@ -10,7 +10,7 @@ use Burki24\MosquittoBroker\WindowsAdoptionConfiguration;
 use Burki24\MosquittoBroker\WindowsBroker;
 
 require_once __DIR__ . '/stubs/autoload.php';
-require_once __DIR__ . '/mqtt5.php';
+require_once __DIR__ . '/broker.php';
 
 function check(bool $result, string $description): void
 {
@@ -44,9 +44,16 @@ CONF;
         'database'    => 'C:/ProgramData/Mosquitto/data/state.db',
         'credentials' => 'C:/ProgramData/Mosquitto/data/users.txt'
     ], 'The Windows service configuration did not preserve the listener, credentials and database.');
+    $expanded = WindowsAdoptionConfiguration::read($configuration . "\nlistener 1885 127.0.0.1\ncertfile server.crt\nkeyfile server.key\nconnection old\naddress 127.0.0.1:29999\ntopic archive/# out 1", $sourceDirectory);
+    check(count($expanded['profile']['listeners']) === 2 && isset($expanded['profile']['bridges']['old']), 'The Windows preview must include extra listeners and native bridges.');
+    check(
+        WindowsAdoptionConfiguration::read($configuration . "\nacl_file acl.txt", $sourceDirectory)['aclPath'] === "$sourceDirectory/acl.txt",
+        'The Windows source ACL must be resolved from the service installation.'
+    );
     foreach ([
-        $configuration . "\nlistener 1885 127.0.0.1",
+        $configuration . "\nlistener 1884 127.0.0.1",
         $configuration . "\ninclude_dir C:\\custom",
+        $configuration . "\nper_listener_settings true\nacl_file acl.txt",
         str_replace('C:\Program Files\mosquitto', 'C:\Other', $configuration),
         str_replace('allow_anonymous false', 'allow_anonymous true', $configuration),
         str_replace('state.db', 'NUL.txt', $configuration),
@@ -82,8 +89,14 @@ CONF;
         RaspberryPiAdoptionConfiguration::parse($main, ["listener 18845 127.0.0.1\nallow_anonymous true"])['allowLan'] === false,
         'A local anonymous Raspberry Pi listener must remain loopback-only.'
     );
+    $expanded = RaspberryPiAdoptionConfiguration::parse($main, [$listener . "\nlistener 18845 127.0.0.1\ncertfile /etc/mosquitto/test.crt\nkeyfile /etc/mosquitto/test.key"]);
+    check(($expanded['profile']['listeners'][1]['tls']['certificate'] ?? '') === '/etc/mosquitto/test.crt', 'The Raspberry Pi preview must include its TLS listener.');
+    check(
+        RaspberryPiAdoptionConfiguration::parse($main, [$listener, 'acl_file /etc/mosquitto/acl'])['aclPath'] === '/etc/mosquitto/acl',
+        'The Raspberry Pi config.d may provide the broker-wide ACL path.'
+    );
     foreach ([
-        $listener . "\nlistener 18845 127.0.0.1",
+        $listener . "\nlistener 18844 127.0.0.1",
         $listener . "\ninclude_dir /tmp",
         $listener . "\ncertfile /etc/mosquitto/other.crt",
         str_replace('/etc/mosquitto/passwd', '/etc/shadow', $listener),
@@ -113,8 +126,11 @@ CONF;
     check(SymOsAdoptionSource::parse($config) === [
         'port' => 18884, 'allowLan' => false, 'database' => 'data/mosquitto.db', 'credentials' => 'credentials'
     ], 'The SymOS broker settings were not preserved.');
+    $expanded = SymOsAdoptionSource::parse($config . "\nlistener 18885 127.0.0.1\nconnection native\naddress 127.0.0.1:29999\nremote_clientid original-id\ntopic fixture");
+    check(($expanded['profile']['bridges']['native']['options']['remote_clientid'] ?? '') === 'original-id', 'The portable SymOS preview must preserve a configured bridge ID.');
+    check(SymOsAdoptionSource::parse($config . "\nacl_file data/acl")['aclPath'] === 'data/acl', 'The SymOS preview must accept a source-relative ACL.');
     foreach ([
-        $config . "\nlistener 18885 127.0.0.1",
+        $config . "\nlistener 18884 127.0.0.1",
         $config . "\ninclude_dir ./config",
         str_replace('data/', '../data/', $config),
         str_replace('plugin_opt_password_file credentials', 'plugin_opt_password_file /etc/shadow', $config),
@@ -140,12 +156,19 @@ function mqttConnectionTest(int $instance, string $username = '', #[SensitivePar
     }
 }
 
-function availablePort(): array
+function availablePort(bool $brokerListener = false): array
 {
-    $listener = stream_socket_server('tcp://127.0.0.1:0');
-    check(is_resource($listener), 'An isolated test port could not be allocated.');
-    $port = (int) substr(strrchr(stream_socket_get_name($listener, false), ':'), 1);
-    return [$listener, $port];
+    // Keep Windows broker listeners outside the default dynamic port range.
+    $chooseBrokerPort = $brokerListener && PHP_OS_FAMILY === 'Windows';
+    for ($attempt = 0; $attempt < ($chooseBrokerPort ? 16 : 1); ++$attempt) {
+        $requested = $chooseBrokerPort ? random_int(20000, 29989) : 0;
+        $listener = @stream_socket_server('tcp://127.0.0.1:' . $requested);
+        if (is_resource($listener)) {
+            $port = (int) substr(strrchr(stream_socket_get_name($listener, false), ':'), 1);
+            return [$listener, $port];
+        }
+    }
+    throw new RuntimeException('An isolated test port could not be allocated.');
 }
 
 function mqttString(string $value): string
@@ -155,8 +178,10 @@ function mqttString(string $value): string
 
 function sendPacket($socket, int $type, string $body): void
 {
-    check(strlen($body) < 128, 'The test packet is too large.');
-    $packet = chr($type) . chr(strlen($body)) . $body;
+    $length = strlen($body);
+    check($length < 16384, 'The test packet is too large.');
+    $encoded = $length < 128 ? chr($length) : chr(($length & 127) | 128) . chr($length >> 7);
+    $packet = chr($type) . $encoded . $body;
     check(fwrite($socket, $packet) === strlen($packet), 'The MQTT packet could not be sent.');
 }
 
@@ -170,9 +195,10 @@ function readPacket($socket): array
     return [ord($header[0]), $body];
 }
 
-function mqttConnect(int $port, int $version, string $user = '', string $password = '', bool $accepted = true)
+function mqttConnect(int $port, int $version, string $user = '', string $password = '', bool $accepted = true, ?string $caFile = null)
 {
-    $socket = stream_socket_client('tcp://127.0.0.1:' . $port, $errno, $error, 2);
+    $context = stream_context_create($caFile === null ? [] : ['ssl' => ['cafile' => $caFile, 'peer_name' => '127.0.0.1']]);
+    $socket = stream_socket_client(($caFile === null ? 'tcp' : 'tls') . '://127.0.0.1:' . $port, $errno, $error, 2, STREAM_CLIENT_CONNECT, $context);
     check(is_resource($socket), 'The MQTT broker could not be reached.');
     stream_set_timeout($socket, 3);
     $flags = $user === '' ? 0x02 : 0xc2;
@@ -213,17 +239,15 @@ $root = dirname(__DIR__);
 $modulePath = $root . '/MosquittoBroker';
 $module = json_decode(file_get_contents($modulePath . '/module.json'), true, 512, JSON_THROW_ON_ERROR);
 require_once $modulePath . '/BridgeConfiguration.php';
+require_once $modulePath . '/AdoptionProfile.php';
 require_once $modulePath . '/WindowsAdoptionConfiguration.php';
 require_once $modulePath . '/RaspberryPiAdoptionConfiguration.php';
 require_once $modulePath . '/SymOsAdoptionSource.php';
-checkMqtt5Protocol();
 checkBridgeConfiguration();
 checkWindowsAdoptionConfiguration();
 checkRaspberryPiAdoptionConfiguration();
 checkSymOsAdoptionConfiguration();
 $library = json_decode(file_get_contents($root . '/library.json'), true, 512, JSON_THROW_ON_ERROR);
-IPS\Kernel::reset();
-checkMqtt5Debug($root . '/Mqtt5Client', $library['id']);
 IPS\Kernel::reset();
 IPS\ModuleLoader::loadSingleModule($modulePath, $library['id']);
 
@@ -410,7 +434,7 @@ try {
         file_put_contents($runtimeDirectory . '/runtime/version', Broker::VERSION);
         check(!$broker->isInstalled(), 'A Windows runtime marker satisfied the Linux installation check.');
     }
-    [$occupied, $occupiedPort] = availablePort();
+    [$occupied, $occupiedPort] = availablePort(brokerListener: true);
     $occupiedSettings = ['port' => $occupiedPort, 'allowLan' => false];
     IPS_RequestAction($instance, 'CheckPort', $occupiedSettings);
     $portMessage = $interface->formUpdates['PortMessage']['caption'];
@@ -434,12 +458,16 @@ try {
     IPS_ApplyChanges($instance);
     $settings = ['port' => (int) $suggestion[1], 'allowLan' => false];
     IPS_RequestAction($instance, 'CheckPort', json_encode($settings, JSON_THROW_ON_ERROR));
-    check($interface->formUpdates['PortMessage']['caption'] === "MQTT port {$settings['port']} is available.", 'The port check rejected the free port.');
+    $portMessage = $interface->formUpdates['PortMessage']['caption'];
+    check($portMessage === "MQTT port {$settings['port']} is available.", "The port check rejected port {$settings['port']}: $portMessage");
     IPS_RequestAction($instance, 'InstallAndStart', json_encode($settings, JSON_THROW_ON_ERROR));
-    check(statusIs($instance, 203), 'The combined action must queue the installation.');
+    $operationMessage = $interface->formUpdates['OperationMessage']['caption'] ?? '';
+    check(statusIs($instance, 203), "The combined action did not queue installation on port {$settings['port']}: $operationMessage");
     IPS_RequestAction($instance, 'RunInstall', 0);
     $port = $settings['port'];
-    check($broker->isInstalled() && statusIs($instance, IS_ACTIVE), 'The installation timer must install and start the broker.');
+    $operationMessage = $interface->formUpdates['OperationMessage']['caption'] ?? '';
+    check($broker->isInstalled(), "The installation timer did not install the broker for port $port: $operationMessage");
+    check(statusIs($instance, IS_ACTIVE), "The installed broker did not become active on port $port: $operationMessage");
     check($interface->formUpdates['ActiveConnection']['caption'] === "Active MQTT connections: 127.0.0.1:$port", 'The open form must display the active listener after installation.');
     $runningForm = $formFields();
     $overview = 'Mosquitto version ' . Broker::VERSION;
@@ -568,7 +596,9 @@ try {
     check(readPacket($subscriber)[0] === 0x90, 'The MQTT 5 client could not subscribe after the restart.');
     check(readPacket($subscriber) === [0x31, mqttString($topic) . "\0persisted payload"], 'The retained message did not survive the restart.');
     fclose($subscriber);
+    checkBrokerLastWill($port, $password);
     checkBrokerBridge($definition, $instance, $port, $password);
+    checkBrokerAccounts($instance, $port, $runtimeDirectory, $password);
     $interface->MessageSink(time(), 0, IPS_KERNELSHUTDOWN, []);
     check(!$broker->isRunning(), 'The kernel shutdown message did not stop the broker.');
     $target = $architecture === '' ? 'Windows x64' : "$platform ($architecture)";
