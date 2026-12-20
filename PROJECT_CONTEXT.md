@@ -33,7 +33,7 @@ Die folgenden Schritte bauen auf der Beta 0.28 auf. Zielversion bleibt Symcon 9.
 
 ## Entwicklung und Prüfung
 
-Die CI verwendet Symcon_ModuleCI v1.0.0. Die lokale Testgruppe startet über `php tests/run.php`. Unter Windows x64 und ARM-Linux umfasst sie einen Download und einen echten Broker auf dynamisch zugewiesenen Loopback-Ports. Die offiziellen SymconStubs werden für die Modulstruktur und die Strict-Schnittstelle genutzt.
+Die CI verwendet `Symcon_ModuleCI/php-tests@v1.0.0` und `Symcon_ModuleCI/style@v1.2.0`. Die lokale Testgruppe startet über `php tests/run.php`. Unter Windows x64 und ARM-Linux umfasst sie einen Download und einen echten Broker auf dynamisch zugewiesenen Loopback-Ports. Die offiziellen SymconStubs werden für die Modulstruktur und die Strict-Schnittstelle genutzt.
 
 Für den Stand `9c2c763` bestanden Check Style sowie die Linux-x64- und ARM64-Tests einschließlich SymBox-Stubs. Der Versionsworkflow aktualisierte beim vorherigen Quellcommit auf 0.36. Der Windows-Job scheiterte beim Anwenden einer Bridge-Konfiguration und hinterließ einen Broker-Prozess. Lokal ließ sich derselbe Fehlertyp mit einem erreichbaren Mosquitto reproduzieren. Beim Start über einen 8.3-Kurzpfad meldete `Get-Process.Path` den Kurzpfad, während die Prozesssuche mit dem von `GetFullPath` aufgelösten Langpfad verglich. Auch der temporäre Pfad im GitHub-Job ist abgekürzt. [Windows-Job](https://github.com/Burki24/Symcon_Mosqitto/actions/runs/46862799831/job/143396200836) · [Versionsworkflow](https://github.com/Burki24/Symcon_Mosqitto/actions/runs/46862732138)
 
